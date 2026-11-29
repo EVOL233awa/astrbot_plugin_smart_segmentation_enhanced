@@ -8,8 +8,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from segmentation import (
     local_fallback_split,
     parse_segments_from_model_output,
+    stabilize_segment_lengths,
 )
-from segmentation.boundary import _force_split_by_symbols
+from segmentation.boundary import _force_split_by_symbols, _split_plain_text
+from segmentation.markdown_clean import clean_markdown_by_mode
 
 
 class TestSegmentationGuardAndFallback(unittest.TestCase):
@@ -468,6 +470,302 @@ class TestListNumberAndSymbolPreservation(unittest.TestCase):
         text = "ㅋㅋ（笑）收到。"
         segments = local_fallback_split(text, 12, 180)
         self.assertEqual(segments, ["ㅋㅋ", "（笑）", "收到。"])
+
+
+class TestLinebreakBeforeActionBracket(unittest.TestCase):
+    """括号动作另起一行时，换行是段边界，动作段不得粘到上一行末尾。
+
+    线上问题形态：动作括号写在换行之后，前一行以破折号或全角颜文字收尾，
+    回并判定只认句末标点，结果把括号并回了前一句。用例文本均为合成句。
+    """
+
+    @staticmethod
+    def _norm(text: str) -> str:
+        return "".join(text.split())
+
+    def _assert_split(self, text: str, expected: list[str]) -> None:
+        segments = local_fallback_split(text, 12, 180)
+        self.assertEqual(segments, expected)
+        self.assertEqual(self._norm("".join(segments)), self._norm(text))
+
+    def test_paragraph_break_before_action_after_dash(self):
+        """上一行以破折号收尾，双换行后的括号仍独立成条。"""
+        self._assert_split(
+            "他把话说了一半——\n\n（低头看了看手里的杯子）",
+            ["他把话说了一半——", "（低头看了看手里的杯子）"],
+        )
+
+    def test_single_linebreak_before_action_after_dash(self):
+        """单换行同样构成边界。"""
+        self._assert_split(
+            "他把话说了一半——\n（低头看了看手里的杯子）",
+            ["他把话说了一半——", "（低头看了看手里的杯子）"],
+        )
+
+    def test_no_linebreak_still_merges_dash_action(self):
+        """无换行时破折号后的括号仍是句中插入语，既有行为不变。"""
+        text = "他把话说了一半——（低头看了看手里的杯子）"
+        self.assertEqual(local_fallback_split(text, 12, 180), [text])
+
+    def test_paragraph_break_before_action_after_fullwidth_kaomoji(self):
+        """全角 `＞＜` 是颜文字尾部，动作段独立。"""
+        self._assert_split(
+            "窗外的雪还在下 ＞＜\n\n（缩了缩脖子）",
+            ["窗外的雪还在下 ＞＜", "（缩了缩脖子）"],
+        )
+
+    def test_fullwidth_kaomoji_equivalent_to_ascii(self):
+        """全半角等价的颜文字尾部：两种写法切分结果一致。"""
+        full = local_fallback_split("窗外的雪还在下 ＞＜（缩了缩脖子）", 12, 180)
+        ascii_ = local_fallback_split("窗外的雪还在下 ><（缩了缩脖子）", 12, 180)
+        self.assertEqual(full, ["窗外的雪还在下 ＞＜", "（缩了缩脖子）"])
+        self.assertEqual(ascii_, ["窗外的雪还在下 ><", "（缩了缩脖子）"])
+
+    def test_fullwidth_underscore_kaomoji(self):
+        """`＞＿＜` 里的全角下划线同样归一化成颜文字特征。"""
+        self._assert_split(
+            "窗外的雪还在下 ＞＿＜（缩了缩脖子）",
+            ["窗外的雪还在下 ＞＿＜", "（缩了缩脖子）"],
+        )
+
+    def test_crlf_linebreak_before_action(self):
+        """CRLF 换行与 LF 等价。"""
+        self._assert_split(
+            "窗外的雪还在下 ＞＜\r\n\r\n（缩了缩脖子）",
+            ["窗外的雪还在下 ＞＜", "（缩了缩脖子）"],
+        )
+
+    def test_trailing_space_before_linebreak_still_detected(self):
+        """行尾空格不影响换行边界判定。"""
+        self._assert_split(
+            "窗外的雪还在下 ＞＜  \n\n（缩了缩脖子）",
+            ["窗外的雪还在下 ＞＜", "（缩了缩脖子）"],
+        )
+
+    def test_trailing_fullwidth_space_before_linebreak(self):
+        """全角空格行尾同样不吞掉换行边界。"""
+        self._assert_split(
+            "窗外的雪还在下 ＞＜\u3000\n\n（缩了缩脖子）",
+            ["窗外的雪还在下 ＞＜", "（缩了缩脖子）"],
+        )
+
+    def test_unicode_line_separator_is_not_a_linebreak(self):
+        """U+2028 在括号层不算换行：与句切层的换行定义保持一致。
+
+        `split_protected_blocks` 会用 `splitlines()` 把 U+2028 归一成 `\n`，
+        所以公开入口最终仍会切分；但括号层自身不能比句切层更宽，否则同一段
+        文本在两条路径上分法不同。
+        """
+        text = "窗外的雪还在下\u2028（缩了缩脖子）"
+        self.assertEqual(_split_plain_text(text), [text])
+
+    def test_two_samples_end_to_end(self):
+        """两条动作括号换行的完整消息端到端回归。"""
+        text = (
+            "他把伞收起来靠在门边 ＞＜\n\n"
+            "（抖了抖肩上的雪）     屋子里暖气开得很足，他说等雪停了再走。"
+            "可话音刚落下——\n\n"
+            "（往窗外看了一眼）"
+        )
+        segments = local_fallback_split(
+            text, 12, 180, merge_short_tail=True, short_tail_threshold=2
+        )
+        self.assertEqual(
+            segments,
+            [
+                "他把伞收起来靠在门边 ＞＜",
+                "（抖了抖肩上的雪）",
+                "屋子里暖气开得很足，他说等雪停了再走。",
+                "可话音刚落下——",
+                "（往窗外看了一眼）",
+            ],
+        )
+        self.assertEqual(self._norm("".join(segments)), self._norm(text))
+
+    def test_ascii_ellipsis_before_action(self):
+        """ASCII 三点省略号收尾同样是换行边界。"""
+        self._assert_split(
+            "他把话说了一半...\n\n（低头看了看杯子）",
+            ["他把话说了一半...", "（低头看了看杯子）"],
+        )
+
+    def test_fullwidth_ellipsis_before_action(self):
+        """全角省略号收尾同样不阻止括号独立。"""
+        self._assert_split(
+            "他把话说了一半……\n\n（低头看了看杯子）",
+            ["他把话说了一半……", "（低头看了看杯子）"],
+        )
+
+    def test_single_em_dash_before_action(self):
+        """单个破折号（非 `——`）收尾同样以换行为界。"""
+        self._assert_split(
+            "他把话说了一半—\n\n（低头看了看杯子）",
+            ["他把话说了一半—", "（低头看了看杯子）"],
+        )
+
+    def test_indented_action_bracket(self):
+        """括号行首的缩进（空格/制表符/全角空格）不影响边界判定。"""
+        for indent, label in (("  ", "双空格"), ("\t", "制表符"), ("\u3000", "全角空格")):
+            with self.subTest(indent=label):
+                self._assert_split(
+                    f"他把话说了一半——\n{indent}（低头看了看杯子）",
+                    ["他把话说了一半——", "（低头看了看杯子）"],
+                )
+
+    def test_fullwidth_symbol_equivalents_before_action(self):
+        """全角符号收尾按 NFKC 与半角等价，括号不回并。"""
+        for text, expected in (
+            ("温度＝（待定）", ["温度＝", "（待定）"]),
+            ("姓名＿（正楷）", ["姓名＿", "（正楷）"]),
+            ("项目｜（备注）", ["项目｜", "（备注）"]),
+            ("重点＊（注意）", ["重点＊", "（注意）"]),
+            ("路径／（根目录）", ["路径／", "（根目录）"]),
+            ("转义＼（反斜杠）", ["转义＼", "（反斜杠）"]),
+            ("帽子＾（尖角）", ["帽子＾", "（尖角）"]),
+        ):
+            with self.subTest(text=text):
+                self._assert_split(text, expected)
+
+    def test_consecutive_action_brackets_on_own_lines(self):
+        """连续多条动作括号各自独立成条，后文单独成条。"""
+        self._assert_split(
+            "他把话说了一半——\n（放下杯子）\n（看了看窗外）\n然后继续",
+            ["他把话说了一半——", "（放下杯子）", "（看了看窗外）", "然后继续"],
+        )
+
+    def test_square_bracket_action_after_linebreak(self):
+        """方括号注释同样适用换行边界。"""
+        self._assert_split(
+            "他把话说了一半——\n【备注】然后继续",
+            ["他把话说了一半——", "【备注】", "然后继续"],
+        )
+
+    def test_ascii_bracket_action_after_linebreak(self):
+        """英文括号同样适用换行边界。"""
+        self._assert_split(
+            "他把话说了一半——\n(看了看窗外)然后继续",
+            ["他把话说了一半——", "(看了看窗外)", "然后继续"],
+        )
+
+    def test_overlong_action_bracket_stays_atomic(self):
+        """超过单段字数上限的括号动作不被切开。"""
+        body = "把手机放下，叹了口气，然后走到窗边看了看外面的天气，" * 9
+        text = f"他说——\n（{body}）我们继续"
+        segments = local_fallback_split(text, 12, 180)
+        self.assertEqual(len(segments), 3)
+        self.assertTrue(segments[1].startswith("（") and segments[1].endswith("）"))
+        self.assertGreater(len(segments[1]), 180)
+        self.assertEqual(segments[1].count("（"), 1)
+        self.assertEqual(self._norm("".join(segments)), self._norm(text))
+
+    def test_max_segments_saturation_keeps_action_atomic(self):
+        """段数达到上限触发强制合并时，动作段仍不并回前文。"""
+        sentences = "".join(f"这是第{i}句用来凑段数的内容。" for i in range(1, 16))
+        text = f"{sentences}他把话说了一半——\n\n（低头看了看杯子）"
+        segments = local_fallback_split(text, 12, 180)
+        self.assertEqual(len(segments), 12)
+        self.assertEqual(segments[-1], "（低头看了看杯子）")
+        self.assertNotIn("（", segments[-2])
+        self.assertEqual(self._norm("".join(segments)), self._norm(text))
+
+    def test_tight_budget_bracket_after_linebreak(self):
+        """6 段/60 字紧预算下，换行后的动作括号同样独立且不被切开。"""
+        prefix = "他站在窗边看着外面的雨，沉默了很久，像是在等一个自己也不知道会不会来的答案。窗外的风把树影吹得来回晃动，桌上的茶已经凉透了。"
+        text = f"{prefix}——\n\n（转过身，声音很轻）"
+        segments = local_fallback_split(text, 6, 60)
+        self.assertEqual(segments[-1], "（转过身，声音很轻）")
+        self.assertNotIn("（", segments[-2])
+        self.assertEqual(self._norm("".join(segments)), self._norm(text))
+
+    def test_action_bracket_after_protected_block(self):
+        """受保护块（代码围栏/表格）之后的换行括号同样独立。"""
+        for text, bracket, tail, label in (
+            (
+                "先看这段代码。\n\n```python\nprint(1)\n```\n结尾\n\n"
+                "（点头）然后继续说明一些足够长的内容。",
+                "（点头）", "结尾", "代码围栏",
+            ),
+            (
+                "数据如下。\n\n| 项目 | 状态 |\n| --- | --- |\n| A | 完成 |\n"
+                "表格到此\n\n（把表格合上）然后继续。",
+                "（把表格合上）", "表格到此", "表格",
+            ),
+        ):
+            with self.subTest(kind=label):
+                segments = local_fallback_split(text, 12, 180)
+                self.assertIn(bracket, segments)
+                self.assertEqual(segments[segments.index(bracket) - 1], tail)
+                self.assertEqual(self._norm("".join(segments)), self._norm(text))
+
+    def test_pause_punctuation_before_action(self):
+        """逗号/分号/冒号收尾的行同样以换行为界。"""
+        for tail in ("，", "；", "："):
+            with self.subTest(tail=tail):
+                self._assert_split(
+                    f"他顿了一下{tail}\n（转过身）",
+                    [f"他顿了一下{tail}", "（转过身）"],
+                )
+
+    def test_punctuation_after_action_bracket(self):
+        """括号后的逗号跟随括号段，后面的正文独立成条。"""
+        self._assert_split(
+            "他把话说了一半——\n（点头），然后继续",
+            ["他把话说了一半——", "（点头），", "然后继续"],
+        )
+
+    def test_multiline_and_nested_action_bracket_atomic(self):
+        """跨行与嵌套的括号动作保持完整，不被换行规则从内部切开。"""
+        text = "他把话说了一半——\n（先放下杯子，\n又看了看窗外，\n最后叹了口气）然后继续"
+        segments = local_fallback_split(text, 12, 180)
+        self.assertEqual(segments[0], "他把话说了一半——")
+        self.assertEqual(segments[1], "（先放下杯子，\n又看了看窗外，\n最后叹了口气）")
+        self.assertEqual(segments[2], "然后继续")
+        self.assertEqual(self._norm("".join(segments)), self._norm(text))
+
+        nested = "他把话说了一半——\n（把杯子（那只旧杯子）放下）然后继续"
+        self._assert_split(
+            nested,
+            ["他把话说了一半——", "（把杯子（那只旧杯子）放下）", "然后继续"],
+        )
+
+    def test_production_pipeline_end_to_end(self):
+        """生产链路（清洗→本地切分→长度稳定）下换行括号仍独立成条。"""
+        text = (
+            "他把伞收起来靠在门边 ＞＜\n\n（抖了抖肩上的雪）"
+            "屋子里暖气开得很足，可话音刚落下——\n\n（往窗外看了一眼）"
+        )
+        cleaned = clean_markdown_by_mode(text, "light")
+        segments = local_fallback_split(
+            cleaned, 12, 180, merge_short_tail=True, short_tail_threshold=2
+        )
+        segments = stabilize_segment_lengths(
+            segments,
+            max_segments=12,
+            max_chars_per_segment=180,
+            pause_min_chars=4,
+        )
+        self.assertEqual(
+            segments,
+            [
+                "他把伞收起来靠在门边 ＞＜",
+                "（抖了抖肩上的雪）",
+                "屋子里暖气开得很足，可话音刚落下——",
+                "（往窗外看了一眼）",
+            ],
+        )
+        self.assertEqual(self._norm("".join(segments)), self._norm(text))
+
+    def test_linebreak_variants_and_no_limits(self):
+        """无上限配置、bare CR、多换行夹空格同样以换行为界。"""
+        for text, max_segs, max_chars, label in (
+            ("他把话说了一半——\n\n（低头看了看杯子）", 0, 0, "0/0 无上限"),
+            ("他把话说了一半——\r（低头看了看杯子）", 12, 180, "bare CR"),
+            ("他把话说了一半——\n  \n  （低头看了看杯子）", 12, 180, "多换行夹空格"),
+        ):
+            with self.subTest(case=label):
+                segments = local_fallback_split(text, max_segs, max_chars)
+                self.assertEqual(segments, ["他把话说了一半——", "（低头看了看杯子）"])
+                self.assertEqual(self._norm("".join(segments)), self._norm(text))
 
 
 class TestModelOutputBracketIntegrity(unittest.TestCase):

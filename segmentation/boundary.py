@@ -44,6 +44,24 @@ def _ends_at_hard_sentence(text: str) -> bool:
 
 _SENTENCE_BOUNDARY_CHARS = frozenset("。！？!?~…")
 
+# 行尾空白（不含换行）：判断「末尾是否落在换行上」时先剥掉这些字符，
+# 否则 `她笑了\n\n  ` 这种行尾空格会让换行判定失效。
+_LINEBREAK_TRAIL_CHARS = " \t\u3000"
+
+# 只认 \r 与 \n：其余 Unicode 分隔符（\u2028 等）在 _sentence_split_line
+# 与 _tier_cut_positions 里都不是换行，这里放宽会让括号边界与句切边界分叉。
+_LINEBREAK_CHARS = ("\n", "\r")
+
+
+def _ends_with_linebreak(text: str) -> bool:
+    """判断文本末尾（忽略行尾空白）是否落在换行上。
+
+    换行在 _tier_cut_positions 里是一级切点，括号回并必须同等对待：
+    作者把动作括号写在新行，就不能再并回上一行，否则动作段会粘到
+    前一句尾巴上（`他把话说了一半——\\n\\n（低头看了看杯子）`）。
+    """
+    return text.rstrip(_LINEBREAK_TRAIL_CHARS).endswith(_LINEBREAK_CHARS)
+
 
 def _ends_at_sentence_boundary(text: str) -> bool:
     """结尾是否落在句读标点上（跳过引号、括号等收尾符）。
@@ -78,13 +96,19 @@ def _ends_with_kaomoji(text: str) -> bool:
 
     只扫末尾连续的符号；遇到字母、数字或汉字即停止，避免把
     `1<2（例子）` 这类正文误判成颜文字。
+
+    逐字符 NFKC 归一化后再比对特征集：全角 `＞＜`（U+FF1E/FF1C）与半角
+    `><` 是同一个颜文字，不归一化会被当成正文，动作括号随之被回并。
     """
     stripped = text.rstrip()
     for index in range(len(stripped) - 1, -1, -1):
         char = stripped[index]
-        # 先查特征字符集再查字母数字：ㅋ/ㅠ 这类谚文字母本身就是颜文字，
-        # 会被 isalnum() 提前拦下，顺序反了它们永远不命中。
+        # 先查原始字符再查归一化结果：谚文兼容字母（ㅋ U+314B）经 NFKC 会
+        # 变成字母类字形（ᄏ U+110F），归一化后查表就命中不了，且 isalnum()
+        # 为真会提前判成正文。
         if char in _KAOMOJI_TAIL_CHARS:
+            return True
+        if unicodedata.normalize("NFKC", char) in _KAOMOJI_TAIL_CHARS:
             return True
         if char.isalnum():
             return False
@@ -636,6 +660,9 @@ def _split_plain_text(
             # 句尾挂着颜文字/语气符号时（`怎么办啦>_<（动作）`），括号是
             # 动作而不是句中插入语，同样不回并。
             and not _ends_with_kaomoji(expanded[-1])
+            # 作者把括号动作另起一行时，换行本身就是段边界（与
+            # _tier_cut_positions 的一级切点一致），不能回并进上一行。
+            and not _ends_with_linebreak(expanded[-1])
         ):
             expanded[-1] += part
             continue
