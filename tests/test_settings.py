@@ -117,7 +117,7 @@ class TestBooleanConfigParsing(unittest.TestCase):
 
 
 class TestSmartDelaySymbolConflict(unittest.TestCase):
-    """P3 回归：全半角/省略号写法不同的同一符号也能识别冲突。"""
+    """P3 回归：NFKC 全半角等价，省略号按长度区分（…… ≠ ...）。"""
 
     def test_nfkc_equivalent_conflict_removed_from_increase(self):
         config = SaveableConfig(
@@ -129,9 +129,34 @@ class TestSmartDelaySymbolConflict(unittest.TestCase):
             }
         )
         settings = SmartSegmentationPlugin(FakeContext(), config)._get_settings()
-        # 减少侧生效：增加侧的「！」「……」被剔除
-        self.assertEqual(settings.smart_increase_symbols, ["？"])
+        # 减少侧生效：增加侧的「！」被剔除；「……」按长度与「...」区分，保留
+        self.assertEqual(settings.smart_increase_symbols, ["……", "？"])
         self.assertEqual(settings.smart_decrease_symbols, ["!", "..."])
+
+    def test_single_ellipsis_conflicts_with_three_dots(self):
+        config = SaveableConfig(
+            {
+                "enabled": True,
+                "segmenter_migrated": True,
+                "smart_delay_increase_symbols": ["…"],
+                "smart_delay_decrease_symbols": ["..."],
+            }
+        )
+        settings = SmartSegmentationPlugin(FakeContext(), config)._get_settings()
+        self.assertEqual(settings.smart_increase_symbols, [])
+        self.assertEqual(settings.smart_decrease_symbols, ["..."])
+
+    def test_double_ellipsis_stays_distinct_from_three_dots(self):
+        config = SaveableConfig(
+            {
+                "enabled": True,
+                "segmenter_migrated": True,
+                "smart_delay_increase_symbols": ["……"],
+                "smart_delay_decrease_symbols": ["..."],
+            }
+        )
+        settings = SmartSegmentationPlugin(FakeContext(), config)._get_settings()
+        self.assertEqual(settings.smart_increase_symbols, ["……"])
 
 
 class TestFastForwardSettings(unittest.TestCase):
@@ -149,6 +174,10 @@ class TestFastForwardSettings(unittest.TestCase):
         schema = json.loads(schema_path.read_text(encoding="utf-8"))
         defaults = SegmentationSettings()
         self.assertEqual(
+            schema["follow_up_mode"]["default"],
+            defaults.follow_up_mode,
+        )
+        self.assertEqual(
             schema["fast_forward_enabled"]["default"],
             defaults.fast_forward_enabled,
         )
@@ -158,8 +187,22 @@ class TestFastForwardSettings(unittest.TestCase):
         )
         self.assertEqual(
             schema["fast_forward_delay"]["condition"],
-            {"fast_forward_enabled": True},
+            {"fast_forward_enabled": True, "follow_up_mode": "serial"},
         )
+
+    def test_follow_up_mode_default_and_fallback(self):
+        default = SmartSegmentationPlugin(
+            FakeContext(), {"enabled": True}
+        )._get_settings()
+        self.assertEqual(default.follow_up_mode, "serial")
+        invalid = SmartSegmentationPlugin(
+            FakeContext(), {"enabled": True, "follow_up_mode": "turbo"}
+        )._get_settings()
+        self.assertEqual(invalid.follow_up_mode, "serial")
+        interrupt = SmartSegmentationPlugin(
+            FakeContext(), {"enabled": True, "follow_up_mode": "interrupt"}
+        )._get_settings()
+        self.assertEqual(interrupt.follow_up_mode, "interrupt")
 
     def test_delay_clamped_to_slider_range(self):
         low = SmartSegmentationPlugin(

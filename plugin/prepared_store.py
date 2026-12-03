@@ -21,6 +21,7 @@ from ..segmentation import (
     local_fallback_split,
     normalize_content_key,
     normalize_response_text_for_key,
+    reconstruct_segments_from_model_output,
     stabilize_segment_lengths,
 )
 
@@ -31,6 +32,29 @@ class PreparedSegments:
     raw_norm_text: str  # 缓存此分段对应的原始文本规范化表示，用作自愈拼合时的唯一基准
     expires_at: float
     match_key: str = ""
+
+
+def _rebuild_prepared_segments(
+    segments: list[str],
+    outbound_text: str,
+) -> list[str] | None:
+    """用预分段边界在 outbound 原文上重建，保留新插入的 emoji/标点。
+
+    预分段只提供切点，重建后的段文本全部来自 outbound，因此正文内部
+    新增字符不会丢失；签名校验不通过时返回 None，由调用方本地重切。
+    """
+    rebuilt = reconstruct_segments_from_model_output(
+        list(segments),
+        outbound_text,
+        max_segments=0,
+    )
+    if not rebuilt:
+        return None
+    if normalize_content_key("".join(rebuilt)) != normalize_content_key(
+        outbound_text
+    ):
+        return None
+    return rebuilt
 
 
 def _merge_non_alnum_edges(
@@ -87,10 +111,6 @@ class PreparedStoreMixin:
             match_key=normalize_content_key(response_text),
         )
 
-    def _store_skip_segment(self, session: str, response_text: str) -> None:
-        """缓存本次不分段的负向结果，避免装饰阶段被本地兜底二次拆分。"""
-        self._store_prepared_segments(session, response_text, [])
-
     def _take_prepared_segments_from_event(
         self,
         event: AstrMessageEvent,
@@ -124,7 +144,10 @@ class PreparedStoreMixin:
         outbound_key = normalize_content_key(outbound_text)
         prepared_key = normalize_content_key(prepared_text)
         if outbound_key == prepared_key:
-            return list(prepared_segments)
+            # 内容签名忽略标点/emoji；只在头尾差异已由 _merge_non_alnum_edges
+            # 处理时才能直接复用预分段。走到这里说明中间有插入或被改写字符，
+            # 按预分段边界在 outbound 原文上重建，保留这些字符。
+            return _rebuild_prepared_segments(prepared_segments, outbound_text)
         if outbound_key.startswith(prepared_key) and outbound_text.startswith(
             prepared_text
         ):
@@ -151,7 +174,16 @@ class PreparedStoreMixin:
         # 预处理的分段边界全部保留。
         aligned = align_prepared_in_outbound(outbound_text, prepared_text)
         if aligned is not None:
-            head, _middle, tail = aligned
+            head, middle, tail = aligned
+            if normalize_response_text_for_key(
+                middle
+            ) != normalize_response_text_for_key(prepared_text):
+                # prepared 段内部被改写/插入了字符（如开头 emoji 归入
+                # middle），缓存分段无法覆盖，按预分段边界重建 outbound。
+                return _rebuild_prepared_segments(
+                    prepared_segments,
+                    outbound_text,
+                )
             segments = list(prepared_segments)
             segments = self._prepend_aligned_parts(
                 segments,
@@ -171,6 +203,7 @@ class PreparedStoreMixin:
                     max_segments=settings.max_segments,
                     max_chars_per_segment=settings.max_chars_per_segment,
                     pause_min_chars=settings.ellipsis_pause_min_chars,
+                    remove_thinking=settings.strip_thinking_tags,
                 )
             return segments
         return None
@@ -250,6 +283,11 @@ class PreparedStoreMixin:
         norm_outbound = normalize_response_text_for_key(outbound_text)
         if not normalized_session or not norm_outbound:
             return None
+        # 短于 min_length 的 outbound 不应借用缓存里的旧分段：内容签名忽略
+        # 标点，短文本极易与历史长文本的片段撞签名，复用后会把一条短回复
+        # 拆成多条。
+        if len(outbound_text) < min_length:
+            return None
 
         # 1. 精确哈希匹配
         text_hash = hash_normalized_text(outbound_text)
@@ -266,20 +304,22 @@ class PreparedStoreMixin:
         }
         if session_entries:
             outbound_match_key = normalize_content_key(outbound_text)
-            negative_key: tuple[str, str] | None = None
+            outbound_norm_text = normalize_response_text_for_key(outbound_text)
             for key, entry in session_entries.items():
                 if entry.match_key and entry.match_key == outbound_match_key:
-                    # 同一内容签名下正向条目优先，负向条目（segments 为空）
-                    # 只在没有任何正向条目命中时才生效，避免结果依赖插入顺序。
-                    if not entry.segments:
-                        if negative_key is None:
-                            negative_key = key
+                    if outbound_norm_text != entry.raw_norm_text:
+                        # 签名相同但正文内部有差异（emoji/标点被插入或
+                        # 改写）：按预分段边界重建 outbound，保留新字符。
+                        rebuilt = _rebuild_prepared_segments(
+                            entry.segments,
+                            outbound_text,
+                        )
+                        if rebuilt is not None:
+                            self._prepared_segments.pop(key, None)
+                            return rebuilt
                         continue
                     self._prepared_segments.pop(key, None)
                     return list(entry.segments)
-            if negative_key is not None:
-                self._prepared_segments.pop(negative_key, None)
-                return []
 
             remaining = outbound_match_key
             assembled_segs = []
@@ -290,9 +330,11 @@ class PreparedStoreMixin:
                 best_match_key = None
                 for key, val in session_entries.items():
                     piece = val.match_key
-                    # 负向缓存条目（segments 为空，表示"该文本不分段"）不参与拼合，
-                    # 否则其覆盖的中间文本会被空分段吞掉。
-                    if not val.segments:
+                    if (
+                        piece == outbound_match_key
+                        and outbound_norm_text != val.raw_norm_text
+                    ):
+                        # 整段签名相同但正文内部有差异，不能靠贪婪拼合复用。
                         continue
                     if piece and remaining.startswith(piece):
                         piece_length = len(piece)
@@ -304,6 +346,9 @@ class PreparedStoreMixin:
                     assembled_segs.extend(best_match_segs)
                     remaining = remaining[best_match_len:]
                     matched_keys.append(best_match_key)
+                    # 同一缓存条目只能消费一次，避免重复文本把同一条目
+                    # 反复拼进结果。
+                    session_entries.pop(best_match_key, None)
                 else:
                     break
 
@@ -318,13 +363,7 @@ class PreparedStoreMixin:
             best_aligned_entry: Any = None
             best_aligned_parts: tuple[str, str, str] | None = None
             for key, val in session_entries.items():
-                # 负向缓存条目（segments 为空）不参与 contains 对齐，
-                # 否则对齐命中的正文会被空分段吞掉。
-                if not val.segments:
-                    continue
                 if not val.match_key or len(val.match_key) < 8:
-                    continue
-                if val.match_key == outbound_match_key:
                     continue
                 aligned = align_prepared_in_outbound(
                     outbound_text, val.raw_norm_text
@@ -346,7 +385,16 @@ class PreparedStoreMixin:
                 and best_aligned_parts is not None
             ):
                 self._prepared_segments.pop(best_aligned_key, None)
-                head, _middle, tail = best_aligned_parts
+                head, middle, tail = best_aligned_parts
+                if normalize_response_text_for_key(
+                    middle
+                ) != best_aligned_entry.raw_norm_text:
+                    # 缓存段内部出现新增字符时不能整段替换，按预分段边界
+                    # 在 outbound 原文上重建，保留新增的 emoji/标点。
+                    return _rebuild_prepared_segments(
+                        best_aligned_entry.segments,
+                        outbound_text,
+                    )
                 pooled_settings = SegmentationSettings(
                     max_segments=max_segments,
                     max_chars_per_segment=max_chars_per_segment,
@@ -376,6 +424,7 @@ class PreparedStoreMixin:
                         max_segments=max_segments,
                         max_chars_per_segment=max_chars_per_segment,
                         pause_min_chars=ellipsis_pause_min_chars,
+                        remove_thinking=remove_thinking,
                     )
                 return segments
 

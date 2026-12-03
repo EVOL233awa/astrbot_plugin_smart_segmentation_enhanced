@@ -74,6 +74,7 @@ def _install_fake_astrbot():
         return deco
 
     filter_mod.on_llm_response = hook
+    filter_mod.on_waiting_llm_request = hook
     filter_mod.on_decorating_result = hook
     filter_mod.after_message_sent = hook
     event_mod.filter = filter_mod

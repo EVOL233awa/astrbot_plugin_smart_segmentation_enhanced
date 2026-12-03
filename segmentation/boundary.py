@@ -63,6 +63,15 @@ def _ends_with_linebreak(text: str) -> bool:
     return text.rstrip(_LINEBREAK_TRAIL_CHARS).endswith(_LINEBREAK_CHARS)
 
 
+def _ends_with_paragraph_break(text: str) -> bool:
+    """判断文本末尾（忽略行尾空白）是否停在空行（两个及以上换行）上。"""
+    core = text.rstrip(_LINEBREAK_TRAIL_CHARS)
+    if not core.endswith("\n"):
+        return False
+    trailing = core[len(core.rstrip("\n" + _LINEBREAK_TRAIL_CHARS)):]
+    return trailing.count("\n") >= 2
+
+
 def _ends_at_sentence_boundary(text: str) -> bool:
     """结尾是否落在句读标点上（跳过引号、括号等收尾符）。
 
@@ -149,6 +158,10 @@ _SECONDARY_CUT_CHARS = frozenset("；;")
 _TERTIARY_CUT_CHARS = frozenset("，,、")
 # 终止标点簇之后紧跟的停顿符跟随前一段，避免切出以标点开头的碎片段。
 _TRAILING_PAUSE_CHARS = frozenset("，,、；;")
+# 终止标点簇后的收尾符号（全角冒号与中英文收尾引号）同样跟随前一段：
+# 括号 span 后的「（动作）：正文」不得让后段以冒号开头；只吸收收尾
+# 引号，不吸收开引号（“ ‘ 「 『 《）。
+_TRAILING_CLOSE_CHARS = frozenset("：\"'”’」』")
 # 非末尾片段长度小于等于该值视为过短段，降为最低优先级。
 _MIN_FRAGMENT_CHARS = 2
 
@@ -302,7 +315,9 @@ def _terminator_cluster_end(text: str, index: int) -> int:
                 end = probe
                 continue
         break
-    while end < length and text[end] in _TRAILING_PAUSE_CHARS:
+    while end < length and (
+        text[end] in _TRAILING_PAUSE_CHARS or text[end] in _TRAILING_CLOSE_CHARS
+    ):
         end += 1
     return end
 
@@ -598,13 +613,42 @@ def _sentence_split_line(
     return parts
 
 
-def _mask_inline_atoms(text: str) -> tuple[str, list[str]]:
+class _InlineAtomList(list[str]):
+    """本批掩码的原子内容与占位符前缀（同一文本上按掩码层级区分）。"""
+
+    __slots__ = ("prefix",)
+
+    def __init__(self, prefix: str = "A") -> None:
+        super().__init__()
+        self.prefix = prefix
+
+
+def _next_atom_prefix(text: str) -> str:
+    """选择本层掩码的占位符前缀：跳过文本里已有的各层占位符前缀。
+
+    同一段文本上嵌套第二次掩码时（外层占位符仍在文本里），内层若继续用
+    同一前缀重新从 0 编号，会与外层占位符同号，_restore_inline_atoms 的
+    全局替换就会把外层原子替换成内层原子内容。按层级换前缀后各层编号
+    互不相同，且首层（普通原文）仍保持 A 前缀不变。
+    """
+    used = set(re.findall(r"\x00([A-Z])\d+\x00", text))
+    for code in range(ord("A"), ord("Z") + 1):
+        prefix = chr(code)
+        if prefix not in used:
+            return prefix
+    raise ValueError("行内原子掩码层级过多，无法分配唯一占位符前缀")
+
+
+def _mask_inline_atoms(text: str) -> tuple[str, _InlineAtomList]:
     """保护行内代码、Markdown 链接/图片与裸链接，返回 (masked_text, atoms)。"""
-    atoms: list[str] = []
+    atoms = _InlineAtomList(_next_atom_prefix(text))
+
+    def _new_placeholder() -> str:
+        return f"\x00{atoms.prefix}{len(atoms) - 1}\x00"
 
     def _repl(match: re.Match[str]) -> str:
         atoms.append(match.group(0))
-        return f"\x00A{len(atoms) - 1}\x00"
+        return _new_placeholder()
 
     def _repl_url(match: re.Match[str]) -> str:
         # 句末标点不属于链接：URL 只保护主体，尾部标点留在掩码外，
@@ -615,20 +659,46 @@ def _mask_inline_atoms(text: str) -> tuple[str, list[str]]:
             trail = url[-1] + trail
             url = url[:-1]
         atoms.append(url)
-        return f"\x00A{len(atoms) - 1}\x00" + trail
+        return _new_placeholder() + trail
 
     masked = _INLINE_CODE_RE.sub(_repl, text)
     masked = _LINK_IMAGE_RE.sub(_repl, masked)
     masked = _CQ_CODE_RE.sub(_repl, masked)
     masked = _BARE_URL_RE.sub(_repl_url, masked)
     masked = _NUMERIC_RANGE_RE.sub(_repl, masked)
+    _flatten_nested_atoms(atoms)
     return masked, atoms
 
 
+def _flatten_nested_atoms(atoms: _InlineAtomList) -> None:
+    """把本层原子内容里引用的本层占位符展开为真实内容。
+
+    逐个正则依次替换时，后一个正则可能把前一个占位符包进自己的原子
+    （如链接文字里的行内代码、紧邻行内代码的裸链接）。嵌套占位符留在
+    atoms 里会让单层还原（packing 直接取 atoms[index]）漏出 NUL，
+    也会让位置映射按占位符长度而不是原内容长度计算。这里递归展开，
+    保持每个原子内容都是不含占位符的原文片段。
+    """
+    pattern = re.compile(rf"\x00{atoms.prefix}(\d+)\x00")
+
+    def _expand(content: str, stack: frozenset[int]) -> str:
+        def _replace(match: re.Match[str]) -> str:
+            index = int(match.group(1))
+            if index >= len(atoms) or index in stack:
+                return match.group(0)
+            return _expand(atoms[index], stack | {index})
+
+        return pattern.sub(_replace, content)
+
+    for index in range(len(atoms)):
+        atoms[index] = _expand(atoms[index], frozenset({index}))
+
+
 def _restore_inline_atoms(text: str, atoms: list[str]) -> str:
-    """把行内原子占位符还原为原始内容。"""
+    """把行内原子占位符还原为原始内容（只替换本层前缀的占位符）。"""
+    prefix = getattr(atoms, "prefix", "A")
     for index in range(len(atoms) - 1, -1, -1):
-        text = text.replace(f"\x00A{index}\x00", atoms[index])
+        text = text.replace(f"\x00{prefix}{index}\x00", atoms[index])
     return text
 
 
@@ -679,10 +749,14 @@ def _split_plain_text(
         # 「空。」）同样回并——但动作段原子性优先：碎段绝不回并进动作段
         # （如「（动作）」后的短应答「在。」「能。」保持独立）。
         if merged and (
-            is_kaomoji_or_pure_punct(part)
+            (
+                is_kaomoji_or_pure_punct(part)
+                and not _ends_with_paragraph_break(merged[-1])
+            )
             or (
                 len(part.strip()) <= _MIN_FRAGMENT_CHARS
                 and not is_action_only_text(merged[-1])
+                and not _ends_with_paragraph_break(merged[-1])
             )
         ):
             merged[-1] += part
@@ -772,8 +846,9 @@ def split_text_at_brackets(text: str) -> list[str]:
             index += 1
             continue
 
-        # 2026-09-13 用户裁定：括号动作一律优先独立成段（固定优先级，
-        # 不区分句中/句首、不做长度区分），覆盖 v1.4.0 的句中括号回并规则。
+        # 本函数把括号固定优先独立成段（不区分句中/句首、不做长度区分）。
+        # 调用方 _split_plain_text 仍保留 v1.4.0 的「句中插入语回并」规则：
+        # 非动作括号在句中时会并回前文，句首/句末动作括号保持独立。
         # 括号独立后，紧随的终止标点簇与停顿符跟随括号段，
         # 避免后一段以前导标点开头；但省略号例外——「（声音很低）……」
         # 的省略号归下一段开头（「……原来被靠着睡」），两个符号不连排。
@@ -844,25 +919,32 @@ def split_segments_at_bracket_boundaries(
 
 
 def _masked_position_map(masked_text: str, atoms: list[str]) -> list[int]:
-    """Map masked inline-atom placeholders back to original character indexes."""
+    """Map masked inline-atom placeholders back to original character indexes.
+
+    只识别本层 atoms.prefix 对应的占位符；其它前缀是外层掩码遗留的
+    普通字符，按逐字符长度计入映射。
+    """
+    prefix = getattr(atoms, "prefix", "A")
     mapping: list[int] = []
     original_index = 0
     index = 0
     while index < len(masked_text):
-        if masked_text.startswith("\x00A", index):
+        if masked_text.startswith(f"\x00{prefix}", index):
             end = masked_text.find("\x00", index + 2)
             if end == -1:
                 end = len(masked_text) - 1
             atom_number = masked_text[index + 2 : end]
-            atom_len = (
-                len(atoms[int(atom_number)])
-                if atom_number.isdigit() and int(atom_number) < len(atoms)
-                else 1
-            )
-            while index <= end:
-                mapping.append(original_index)
-                index += 1
-            original_index += atom_len
+            if atom_number.isdigit() and int(atom_number) < len(atoms):
+                atom_len = len(atoms[int(atom_number)])
+                while index <= end:
+                    mapping.append(original_index)
+                    index += 1
+                original_index += atom_len
+            else:
+                while index <= end:
+                    mapping.append(original_index)
+                    index += 1
+                    original_index += 1
         else:
             mapping.append(original_index)
             index += 1

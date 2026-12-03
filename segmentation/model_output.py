@@ -12,6 +12,7 @@ from .boundary import (
     _LEFT_BOUNDARY_CHARS,
     _PAUSE_BREAK_MIN_CHARS,
     _top_level_bracket_spans,
+    _terminator_cluster_end,
     split_segments_at_bracket_boundaries,
 )
 from .local_split import expand_under_split_natural_segments, local_fallback_split, stabilize_segment_lengths
@@ -86,6 +87,9 @@ def align_prepared_in_outbound(
     prepared_key = normalize_content_key(prepared)
     if not prepared_key or len(prepared_key) < 4:
         return None
+    # lower() 可能把单个字符展开成多个码位（如 İ），原文 alnum 计数必须
+    # 单独从 prepared 原文统计，不能用 prepared_key 的码位长度。
+    prepared_alnum_count = sum(1 for char in prepared if char.isalnum())
     index = outbound_key.find(prepared_key)
     if index == -1:
         return None
@@ -123,16 +127,18 @@ def align_prepared_in_outbound(
             lead_end += 1
         head_end = lead_end
 
-    middle_end = _pos_after_alnum_count(outbound, head_end, len(prepared_key))
+    middle_end = _pos_after_alnum_count(outbound, head_end, prepared_alnum_count)
     if middle_end == -1:
         return None
     raw_middle_end = middle_end
     while middle_end < len(outbound) and not outbound[middle_end].isalnum():
         middle_end += 1
     # 吸收区间（prepared 末尾标点）与 prepared 原文结尾重叠的部分保留在
-    # middle，避免标点被划给 tail 造成内容重复。
+    # middle；不属于 prepared 的尾部插入内容（emoji/额外标点）留在 tail，
+    # 避免调用方用缓存分段替换 middle 时把它们一起丢掉。
     prep_tail = prepared.rstrip()
     absorb_tail = outbound[raw_middle_end:middle_end]
+    middle_end = raw_middle_end
     for k in range(min(len(prep_tail), len(absorb_tail), 8), 0, -1):
         if absorb_tail.startswith(prep_tail[-k:]):
             middle_end = raw_middle_end + k
@@ -199,14 +205,20 @@ def reconstruct_segments_from_model_output(
     if not original or not model_segments:
         return None
 
-    orig_chars = [
-        (char, index) for index, char in enumerate(original) if char.isalnum()
-    ]
-    if not orig_chars:
+    orig_sig_parts: list[str] = []
+    sig_positions: list[int] = []
+    for index, char in enumerate(original):
+        if not char.isalnum():
+            continue
+        lowered = char.lower()
+        # lower() 可能把单个字符展开成多个码位（如 'İ'），原字符下标必须
+        # 按展开后的每个码位同步登记，否则签名下标与原文位置错位。
+        orig_sig_parts.append(lowered)
+        sig_positions.extend([index] * len(lowered))
+    if not orig_sig_parts:
         return None
 
-    orig_sig = "".join(char.lower() for char, _ in orig_chars)
-    orig_positions = [index for _, index in orig_chars]
+    orig_sig = "".join(orig_sig_parts)
     matches: list[tuple[int, int]] = []
     cursor = 0
 
@@ -225,7 +237,7 @@ def reconstruct_segments_from_model_output(
 
     starts = [0]
     for i in range(1, len(matches)):
-        raw_start = orig_positions[matches[i][0]]
+        raw_start = sig_positions[matches[i][0]]
         start = _find_model_segment_start(original, raw_start)
         starts.append(start)
 
@@ -245,7 +257,14 @@ def reconstruct_segments_from_model_output(
             if prev_text.strip() and not _ends_at_sentence_boundary(prev_text):
                 continue
         bounds.add(span_start)
-        bounds.add(span_end)
+        # 紧随括号的终止标点簇跟随括号段（规则与 boundary.split_text_at_brackets
+        # 一致，省略号例外归下一段），避免后段以前导标点开头。
+        span_boundary = span_end
+        if span_boundary < len(original) and original[span_boundary] != "…":
+            span_boundary = max(
+                span_boundary, _terminator_cluster_end(original, span_boundary)
+            )
+        bounds.add(span_boundary)
     ordered_bounds = sorted(bounds)
 
     segments = []
@@ -403,6 +422,7 @@ def parse_segments_from_model_output(
         normalized = expand_under_split_natural_segments(
             reconstructed,
             pause_min_chars=pause_min_chars,
+            remove_thinking=remove_thinking,
         )
 
     except Exception:
@@ -471,6 +491,7 @@ def parse_segments_from_model_output(
         max_segments=max_segs,
         max_chars_per_segment=max_chars_per_segment,
         pause_min_chars=pause_min_chars,
+        remove_thinking=remove_thinking,
     )
     if merge_short_tail:
         final_merged = merge_short_tail_segment(

@@ -19,6 +19,21 @@ class TestSegmentationGuardAndFallback(unittest.TestCase):
             compute_target_segment_length("x" * 500, 12, 180),
         )
 
+    def test_target_floor_scales_with_average_sentence_length(self):
+        """固定 20 字下限已移除，短平均句长不再被强行抬到 20。"""
+        self.assertEqual(
+            compute_target_segment_length("x" * 20, 12, 180, sentence_lengths=[5, 5]),
+            13,
+        )
+        self.assertLess(
+            compute_target_segment_length("x" * 20, 12, 180, sentence_lengths=[5, 5]),
+            20,
+        )
+        self.assertEqual(
+            compute_target_segment_length("x" * 40, 12, 180, sentence_lengths=[20, 20]),
+            30,
+        )
+
     def test_dynamic_target_short_sentences_not_glued(self):
         """验证短句按动态目标切短，不粘连成一条长消息。"""
         segments = local_fallback_split(
@@ -61,6 +76,18 @@ class TestSegmentationGuardAndFallback(unittest.TestCase):
         text = "。".join(f"这是第{i}句比较短的内容" for i in range(1, 30)) + "。"
         segments = local_fallback_split(text, 12, 180)
         self.assertLessEqual(len(segments), 12)
+
+    def test_force_split_symbols_respect_max_segments(self):
+        """D-14：强制切分点多于 max_segments 时，以最大分段数量优先。"""
+        text = "甲|乙|丙|丁"
+        segments = local_fallback_split(
+            text,
+            2,
+            180,
+            force_split_symbols=["|"],
+        )
+        self.assertLessEqual(len(segments), 2)
+        self.assertEqual("".join(segments), text)
 
     def test_global_max_segments_hard_with_many_action_segments(self):
         """验证动作原子段过多时仍受全局 max_segments 硬上限约束。"""

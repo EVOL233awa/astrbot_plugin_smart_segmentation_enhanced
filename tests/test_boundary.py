@@ -141,9 +141,21 @@ class TestWhitespaceQuotesAndActionBoundaries(unittest.TestCase):
         segments = local_fallback_split(
             "老师，晚上好。\n\n您看起来有些疲倦。需要休息吗？", 12, 180
         )
-        joined = "".join(segments)
-        self.assertIn("\n\n", joined)
-        self.assertNotIn("好。您看起来", joined)
+        self.assertEqual(
+            segments,
+            ["老师，晚上好。", "您看起来有些疲倦。需要休息吗？"],
+        )
+
+    def test_short_sentence_after_paragraph_break_not_glued(self):
+        """动作段后的短句与空行后的正文必须分成两条消息。"""
+        self.assertEqual(
+            local_fallback_split(
+                "（把茶杯放回桌面，停了一拍）嗯。\n\n那件事，换谁来说，都说不清楚。",
+                12,
+                180,
+            ),
+            ["（把茶杯放回桌面，停了一拍）", "嗯。", "那件事，换谁来说，都说不清楚。"],
+        )
 
     def test_force_split_absorbs_punctuation_cluster(self):
         self.assertEqual(

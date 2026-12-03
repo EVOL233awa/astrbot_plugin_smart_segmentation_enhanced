@@ -85,31 +85,51 @@ class TestSessionSerialization(unittest.IsolatedAsyncioTestCase):
         plugin = self._make_plugin()
         plugin._store_prepared_segments(
             "s",
+            "今天天气很好，我们一起去公园散步吧。",
+            ["今天天气很好，", "我们一起去公园散步吧。"],
+        )
+        # 切点沿用缓存分段，但标点以 outbound 原文为准，不再用旧标点覆盖。
+        self.assertEqual(
+            plugin._pop_prepared_segments(
+                "s",
+                "今天天气很好！我们一起去公园散步吧？",
+                min_length=15,
+                max_segments=8,
+            ),
+            ["今天天气很好！", "我们一起去公园散步吧？"],
+        )
+
+    def test_short_outbound_ignores_cache(self):
+        """短于 min_length 的 outbound 不应复用缓存里的旧分段。"""
+        plugin = self._make_plugin()
+        plugin._store_prepared_segments(
+            "s",
             "今天天气很好。",
             ["今天天气很好。"],
         )
-        self.assertEqual(
+        self.assertIsNone(
             plugin._pop_prepared_segments(
                 "s",
                 "今天天气很好，",
                 min_length=15,
                 max_segments=8,
-            ),
-            ["今天天气很好。"],
+            )
         )
 
     def test_greedy_assembly_for_tool_loop(self):
         plugin = SmartSegmentationPlugin(FakeContext(), {"enabled": True})
-        plugin._store_prepared_segments("s", "第一段。", ["第一段。"])
-        plugin._store_prepared_segments("s", "第二段。", ["第二段。"])
+        first = "第一段内容足够长，可以参与拼合。"
+        second = "第二段内容同样足够长，用于拼合。"
+        plugin._store_prepared_segments("s", first, [first])
+        plugin._store_prepared_segments("s", second, [second])
         self.assertEqual(
             plugin._pop_prepared_segments(
                 "s",
-                "第一段。第二段。",
+                first + second,
                 min_length=15,
                 max_segments=8,
             ),
-            ["第一段。", "第二段。"],
+            [first, second],
         )
 
     async def test_full_pipeline_local_only(self):
@@ -318,7 +338,7 @@ class TestFollowUpFastForward(unittest.IsolatedAsyncioTestCase):
         running = self._pending("s")
         plugin._pending_follow_ups["a"] = same
         plugin._pending_follow_ups["b"] = other
-        plugin._running_follow_ups["s"] = running
+        plugin._running_follow_ups["running"] = running
 
         affected = plugin._fast_forward_follow_ups("s")
 

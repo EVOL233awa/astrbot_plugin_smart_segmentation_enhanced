@@ -5,12 +5,11 @@ import random
 import unicodedata
 
 
-# linear 模式的随机抖动上限，与既有行为保持一致。
-_JITTER_MAX_SECONDS = 0.15
+# smart 模式的随机抖动默认值。
+_JITTER_MAX_SECONDS = 0.1
 
-# smart 模式的绝对下限：符号修正（含减少）叠加后间隔也不低于 1s，
-# 降低平台风控风险。
-_SMART_MIN_FLOOR_SECONDS = 1.0
+# linear 与 smart 共用的默认最低发送间隔（风控）；可由配置 min_send_delay 覆盖。
+_MIN_SEND_DELAY_SECONDS = 1.0
 
 # smart 模式的默认符号修正秒数，与 _conf_schema.json 保持一致。
 DEFAULT_SMART_INCREASE_SECONDS = 0.25
@@ -118,6 +117,7 @@ def calculate_send_delay(
     delay_max: float | None,
     *,
     strategy: str = "linear",
+    min_delay_seconds: float = _MIN_SEND_DELAY_SECONDS,
     previous_segment: str | None = None,
     jitter_max_seconds: float = _JITTER_MAX_SECONDS,
     smart_increase_symbols: list[str] | None = None,
@@ -127,18 +127,20 @@ def calculate_send_delay(
 ) -> float:
     """根据文本长度计算分条发送间隔。
 
-    linear（确定性，无抖动）：min(delay_max, base + 段长 × per_char)。
+    linear（确定性，无抖动）：max(min_delay, min(delay_max, base + 段长 × per_char))。
     smart（含随机抖动与符号修正）：
         基础间隔 = min(delay_max, base + 加权长度(非 ASCII 1.0 / ASCII 0.5)
                      × per_char + 抖动(0 ~ jitter_max_seconds))
-        最终间隔 = max(1s, 基础间隔 + 符号修正)
-    符号修正按上一段结尾符号最长匹配（NFKC 归一化，全半角等价），
-    叠加在 delay_max 之上允许浮动；下限 _SMART_MIN_FLOOR_SECONDS（1s，
-    风控）。linear 忽略 previous_segment 与全部 smart 参数。
+        最终间隔 = max(min_delay, min(delay_max, 基础间隔 + 符号修正))
+    符号修正按上一段结尾符号最长匹配（NFKC 归一化，全半角等价）。两种策略
+    的最终间隔都不高于 delay_max（绝对值上限），也都不低于 min_delay_seconds
+    （默认 1s，对应配置 min_send_delay，0 表示关闭保底）；两者冲突时以最低
+    发送间隔为准。linear 忽略 previous_segment 与全部 smart 参数。
     """
-    base = float(delay_base) if delay_base is not None else 2.0
-    per_char = float(delay_per_char) if delay_per_char is not None else 0.05
-    max_d = float(delay_max) if delay_max is not None else 3.0
+    base = float(delay_base) if delay_base is not None else 1.0
+    per_char = float(delay_per_char) if delay_per_char is not None else 0.025
+    max_d = float(delay_max) if delay_max is not None else 2.5
+    min_delay = max(0.0, float(min_delay_seconds))
     is_smart = strategy == "smart"
     if is_smart:
         seg_len = weighted_length(segment)
@@ -155,7 +157,7 @@ def calculate_send_delay(
                 smart_decrease_symbols,
                 smart_decrease_seconds,
             )
-        return max(_SMART_MIN_FLOOR_SECONDS, normalized_delay)
+        return max(min_delay, min(max_d, normalized_delay))
     seg_len = len(segment) if segment else 0
     normalized_delay = base + seg_len * per_char
-    return max(0.0, min(max_d, normalized_delay))
+    return max(min_delay, min(max_d, normalized_delay))

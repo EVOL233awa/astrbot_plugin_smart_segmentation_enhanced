@@ -7,6 +7,12 @@ import re
 import unicodedata
 from typing import Any
 
+from .protection import (
+    _fence_is_nested_container,
+    _quoted_fence,
+    _split_quote_prefix,
+)
+
 
 # 只删成对标签。未闭合的 <thinking> 若按「延伸到文末」删除，正文里出现
 # 字面量标签时会吞掉其后全部可见内容；推理泄漏由宿主 Provider 层处理
@@ -123,36 +129,89 @@ _FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
 def _split_fenced_text(text: str) -> list[tuple[bool, str]]:
     """按 Markdown 代码围栏把文本切成「是否围栏内」片段，围栏行与内容原样保留。
 
-    未闭合的围栏视为延续到文末（与 Markdown 渲染一致），因此其内容也不会被清洗。
+    未闭合的普通围栏视为延续到文末（与 Markdown 渲染一致），其内容不会被清洗；
+    引用围栏只在所在引用块内有效，引用块结束即收尾，围栏外正文照常清洗。
     """
     segments: list[tuple[bool, str]] = []
     buffer: list[str] = []
     fence_char = ""
     fence_length = 0
+    fence_quoted = False
+    fence_nested = False
+    fence_stack: list[int] = []
     in_fence = False
 
     for line in text.splitlines(keepends=True):
         body = line.rstrip("\r\n")
         if in_fence:
-            buffer.append(line)
-            match = _FENCE_CLOSE_RE.match(body)
+            quote_prefix, probe = _split_quote_prefix(body)
+            if not fence_quoted:
+                probe = body
+            match = _FENCE_CLOSE_RE.match(probe)
+            bare_quoted_close = fence_quoted and not quote_prefix
             if (
                 match
                 and match.group(1)[0] == fence_char
-                and len(match.group(1)) >= fence_length
+                and len(match.group(1))
+                >= (fence_stack[0] if bare_quoted_close else fence_stack[-1])
             ):
+                if (
+                    fence_nested
+                    and len(fence_stack) > 1
+                    and not bare_quoted_close
+                ):
+                    fence_stack.pop()
+                    buffer.append(line)
+                    continue
+                buffer.append(line)
                 segments.append((True, "".join(buffer)))
                 buffer = []
                 in_fence = False
-            continue
+                fence_quoted = False
+                fence_nested = False
+                fence_stack = []
+                continue
+            if fence_quoted and not quote_prefix:
+                # 引用围栏不能越过引用块：无引用前缀的普通行结束围栏，
+                # 本行及后续正文重新参与协议清理。
+                segments.append((True, "".join(buffer)))
+                buffer = []
+                in_fence = False
+                fence_quoted = False
+                fence_nested = False
+                fence_stack = []
+            else:
+                buffer.append(line)
+                if fence_nested:
+                    stripped = probe.lstrip()
+                    open_match = _FENCE_OPEN_RE.match(stripped)
+                    if (
+                        open_match is not None
+                        and open_match.group(1)[0] == fence_char
+                    ):
+                        fence_stack.append(len(open_match.group(1)))
+                continue
 
+        quoted = _quoted_fence(body)
         match = _FENCE_OPEN_RE.match(body)
-        if match:
+        if quoted is not None:
+            if buffer:
+                segments.append((False, "".join(buffer)))
+                buffer = []
+            fence_char, fence_length, rest = quoted
+            fence_quoted = True
+            fence_nested = _fence_is_nested_container(rest)
+            fence_stack = [fence_length]
+            in_fence = True
+        elif match:
             if buffer:
                 segments.append((False, "".join(buffer)))
                 buffer = []
             fence_char = match.group(1)[0]
             fence_length = len(match.group(1))
+            fence_quoted = False
+            fence_nested = _fence_is_nested_container(body[match.end():])
+            fence_stack = [fence_length]
             in_fence = True
         buffer.append(line)
 
@@ -168,6 +227,46 @@ def _strip_protocol_outside_fences(chunk: str, remove_thinking: bool) -> str:
     return PROTOCOL_ARTIFACTS_RE.sub("", chunk)
 
 
+def _fenced_spans(text: str) -> list[tuple[int, int]]:
+    """返回代码围栏片段在原文中的 [start, end) 区间。"""
+    spans: list[tuple[int, int]] = []
+    offset = 0
+    for in_fence, chunk in _split_fenced_text(text):
+        if in_fence:
+            spans.append((offset, offset + len(chunk)))
+        offset += len(chunk)
+    return spans
+
+
+def _strip_paired_thinking_before_fences(text: str) -> str:
+    """先删除位于围栏外的成对 thinking 块，再交给围栏拆分。
+
+    thinking 块内部可能含代码围栏，先按围栏切分会让标签对落在不同 chunk，
+    两个 chunk 都匹配不到成对标签。这里按围栏区间判断起始位置：起始于
+    围栏外的 thinking 块整段删除（含其内部围栏）；起始于围栏内的字面量
+    保持原样，避免误删代码示例。
+    """
+    spans = _fenced_spans(text)
+
+    def _inside_fence(position: int) -> bool:
+        return any(start <= position < end for start, end in spans)
+
+    removals = [
+        (match.start(), match.end())
+        for match in THINKING_TAG_RE.finditer(text)
+        if not _inside_fence(match.start())
+    ]
+    if not removals:
+        return text
+    parts: list[str] = []
+    cursor = 0
+    for start, end in removals:
+        parts.append(text[cursor:start])
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
 def strip_thinking_content(text: str, *, remove_thinking: bool = True) -> str:
     """移除 thinking 标签、Tool Call 伪影，只保留最终可见正文（保留通用代码块）。
 
@@ -176,9 +275,12 @@ def strip_thinking_content(text: str, *, remove_thinking: bool = True) -> str:
     """
     if not text:
         return ""
+    source = str(text)
+    if remove_thinking:
+        source = _strip_paired_thinking_before_fences(source)
     return "".join(
         chunk if in_fence else _strip_protocol_outside_fences(chunk, remove_thinking)
-        for in_fence, chunk in _split_fenced_text(str(text))
+        for in_fence, chunk in _split_fenced_text(source)
     ).strip()
 
 
@@ -209,8 +311,26 @@ def is_non_natural_language(text: str) -> bool:
     # 4. 强特征配置字段
     if '"mcpServers"' in stripped or '"active":' in stripped or '"command":' in stripped:
         return True
-        
-    # 5. 特殊字符密度综合判定（已移除多余的二次中文校验）
+
+    # 5. 英文自然语句守卫：ASCII 字母占比高且按空格分成多个单词时，
+    # 引号/冒号/逗号只是正常标点，不能按特殊字符密度判成代码或 JSON。
+    ascii_letters = sum(
+        1 for char in stripped if char.isascii() and char.isalpha()
+    )
+    word_count = sum(
+        1
+        for word in stripped.split()
+        if sum(1 for char in word if char.isalpha()) >= 2
+    )
+    if (
+        len(stripped) > 20
+        and ascii_letters / len(stripped) >= 0.5
+        and stripped.count(" ") >= 2
+        and word_count >= 3
+    ):
+        return False
+
+    # 6. 特殊字符密度综合判定（已移除多余的二次中文校验）
     special_chars = set('{}[]":;,=<>')
     special_count = sum(1 for char in stripped if char in special_chars)
     if len(stripped) > 20 and (special_count / len(stripped)) > 0.15:
@@ -268,6 +388,9 @@ def is_action_only_text(text: str) -> bool:
     if lead:
         stripped = stripped[lead:].lstrip()
     if len(stripped) < 2:
+        return False
+
+    if stripped.startswith(("[At:", "[Face:", "[CQ:")):
         return False
 
     for open_bracket, close_bracket in BRACKET_PAIRS:

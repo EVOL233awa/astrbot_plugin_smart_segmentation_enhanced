@@ -49,6 +49,53 @@ def generate_anchors(count: int, original_text: str) -> list[str]:
     raise ValueError(f"无法为 {count} 个受保护块生成唯一锚点")
 
 
+# str.splitlines() 认作换行、但 normalized 文本里仍可能是原字符的分隔符。
+# split_protected_blocks 按 splitlines() 切行后再用 "\n" 拼接，普通文本
+# 区间里的这些字符会变成 "\n"（长度不变），不能按字面直接 find。
+_LINEBREAK_EQUIV_CHARS = frozenset("\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029")
+
+
+def _locate_run(text: str, content: str, cursor: int) -> tuple[int, int] | None:
+    """定位 content 在 text 中从 cursor 起的 [start, end) 区间。
+
+    splitlines() 归一化会把块内的 U+2028/CR 等行分隔符变成 "\n"，所以
+    内容中的 "\n" 要匹配原文本中的任意等价行分隔符，保证块内容不再是
+    原文子串时仍能按 runs 顺序准确定位。
+    """
+    if not content:
+        return cursor, cursor
+    parts = content.split("\n")
+    if len(parts) == 1:
+        position = text.find(content, cursor)
+        return (position, position + len(content)) if position != -1 else None
+    head = parts[0]
+    search = cursor
+    while True:
+        position = text.find(head, search)
+        if position == -1:
+            return None
+        index = position + len(head)
+        matched = True
+        for part in parts[1:]:
+            if index >= len(text) or text[index] not in _LINEBREAK_EQUIV_CHARS:
+                matched = False
+                break
+            index += 1
+            if not text.startswith(part, index):
+                matched = False
+                break
+            index += len(part)
+        if matched:
+            return position, index
+        search = position + 1
+
+
+def _advance_text_run(text: str, content: str, cursor: int) -> int:
+    """返回普通文本区间 content 在 text 中从 cursor 起的结束位置。"""
+    located = _locate_run(text, content, cursor)
+    return located[1] if located is not None else -1
+
+
 def build_anchor_masking(text: str) -> AnchorMasking | None:
     """把原文中的受保护块原位替换为唯一锚点；没有块时返回 None。
 
@@ -67,15 +114,30 @@ def build_anchor_masking(text: str) -> AnchorMasking | None:
     masked = normalized
     anchor_to_block: dict[str, str] = {}
     cursor = 0
-    for anchor, block in zip(anchors, blocks):
-        position = masked.find(block, cursor)
-        if position == -1:
+    block_index = 0
+    # 按 runs 顺序推进游标：先越过块前的普通文本区间，再在当前游标之后
+    # 定位块。直接 find(block, cursor) 会命中正文里同文的普通出现（例如
+    # 行内代码里提到的 `# 标题`），把锚点插错位置并漏掉真正的保护块。
+    for kind, content in runs:
+        if kind == "text":
+            text_end = _advance_text_run(masked, content, cursor)
+            if text_end == -1:
+                # 文本区间来自同一文本的切分，理论上必然命中；防御性
+                # 返回 None 让调用方降级本地，绝不产出错误掩码。
+                return None
+            cursor = text_end
+            continue
+        anchor = anchors[block_index]
+        block_index += 1
+        located = _locate_run(masked, content, cursor)
+        if located is None:
             # 块内容来自同一文本的切分，理论上必然命中；防御性返回 None
             # 让调用方降级本地，绝不产出错误掩码。
             return None
-        masked = masked[:position] + anchor + masked[position + len(block):]
+        position, block_end = located
+        masked = masked[:position] + anchor + masked[block_end:]
         cursor = position + len(anchor)
-        anchor_to_block[anchor] = block
+        anchor_to_block[anchor] = content
     return AnchorMasking(
         masked_text=masked,
         anchors=anchors,

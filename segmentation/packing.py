@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import re
 import unicodedata
 
 from astrbot.api import logger
@@ -26,6 +27,33 @@ _MAX_CUT_ITERATIONS = 4096
 # 切点两侧都不短于目标长度的该比例时才算「均衡切点」。
 _CUT_BALANCED_RATIO = 0.5
 
+# 段落分隔只由空行承担；单换行仍视为同一段落内的软换行。
+_PARAGRAPH_TRAIL_CHARS = " \t\u3000"
+
+# 协议标记（[At:]/[Face:]/[CQ:]，允许连续多个）整段不可拆。
+_PROTOCOL_MARKER_RE = re.compile(r"(?:\[(?:At|Face|CQ):[^\[\]]*\]\s*)+")
+
+# _mask_inline_atoms 生成的占位符形如 \x00<前缀><编号>\x00。
+_ATOM_PLACEHOLDER_RE = re.compile(r"\x00([A-Z])(\d+)\x00")
+
+
+def _is_protocol_marker_segment(text: str) -> bool:
+    """整段是否只由一个或多个协议标记组成，不含普通正文。"""
+    stripped = str(text or "").strip()
+    if not stripped.startswith(("[At:", "[Face:", "[CQ:")):
+        return False
+    return _PROTOCOL_MARKER_RE.fullmatch(stripped) is not None
+
+
+def _ends_with_paragraph_break(text: str) -> bool:
+    """判断文本末尾（忽略行尾空白）是否停在空行（两个及以上换行）上。"""
+    core = text.rstrip(_PARAGRAPH_TRAIL_CHARS)
+    if not core.endswith("\n"):
+        return False
+    # CRLF 的 \r 也要从行尾簇里剥掉，否则 "\r\n\r\n" 只数到一个 \n。
+    trailing = core[len(core.rstrip("\r\n" + _PARAGRAPH_TRAIL_CHARS)):]
+    return trailing.count("\n") >= 2
+
 
 def compute_target_segment_length(
     text: str,
@@ -40,10 +68,11 @@ def compute_target_segment_length(
     total = len(str(text or ""))
     if sentence_lengths:
         avg = sum(sentence_lengths) / len(sentence_lengths)
-        target = round(avg * 1.5)
+        # 固定 20 字下限会让短消息被强行拼到 20 字；改为随平均句长增长的
+        # 软下限：至少给平均句长再留 8 字，同时保留 1.5 倍均长的主预算。
+        target = max(round(avg * 1.5), round(avg + 8))
     else:
         target = max(90 + round(total * 0.06), 100)
-    target = max(target, 20)
     if max_segs > 0:
         target = max(target, math.ceil(total / max_segs))
     if max_chars > 0:
@@ -98,6 +127,7 @@ def _merge_to_global_max(
                 or _is_unsplittable_segment(right)
                 or has_protected_block(left)
                 or has_protected_block(right)
+                or _ends_with_paragraph_break(left)
             ):
                 continue
             merged = _join_adjacent(left, right)
@@ -292,7 +322,8 @@ def pack_segments_to_target(
                 packed = forced
             else:
                 packed = repacked
-    return [segment.strip() for segment in packed if segment.strip()]
+    attached = _attach_protocol_marker_segments(packed)
+    return [segment.strip() for segment in attached if segment.strip()]
 
 
 def _has_overlong_ordinary_segment(segments: list[str], max_chars: int) -> bool:
@@ -318,6 +349,8 @@ def _pack_with_priority_cuts(
     def _flush(current_text: str) -> list[str]:
         if not current_text:
             return []
+        if _is_unsplittable_segment(current_text):
+            return [current_text]
         if allow_cut:
             return _cut_text_to_max(current_text, max_chars, no_split_around)
         # 不切分模式只做硬单条长度兜底，不做标点优先选点，
@@ -329,13 +362,27 @@ def _pack_with_priority_cuts(
     packed: list[str] = []
     current = ""
     for segment in cleaned:
-        if is_action_only_text(segment):
+        if _is_protocol_marker_segment(segment):
+            # 句末标记优先并入前一段；只有合并后超过硬单条长度时才
+            # 留给收尾阶段挂回前段，避免在 _cut_text_to_max 中断开标记。
+            candidate = _join_adjacent(current, segment) if current else segment
+            if current and max_chars > 0 and len(candidate) > max_chars:
+                packed.extend(_flush(current))
+                current = segment
+            else:
+                current = candidate
+            continue
+        if _is_unsplittable_segment(segment):
             if current:
                 packed.extend(_flush(current))
                 current = ""
             packed.append(segment)
             continue
         if not current:
+            current = segment
+            continue
+        if _ends_with_paragraph_break(current):
+            packed.extend(_flush(current))
             current = segment
             continue
         # 2026-09-13 用户裁定：省略号开头的段是独立停顿起手（「……是老师
@@ -386,6 +433,7 @@ def _repack_within_caps(
             or is_markdown_document(segment)
             or is_non_natural_language(segment)
             or is_action_only_text(segment)
+            or _is_protocol_marker_segment(segment)
         ):
             return None
     total = sum(len(segment) for segment in segments)
@@ -414,15 +462,23 @@ def _repack_within_caps(
             no_split_around=no_split_around,
         )
         if position is None:
-            # 整块没有任何标点/空白切点：按均摊长度物理切，保证推进。
-            chunks = _hard_split_overlong(current, share)
+            # 没有可用标点/空白候选：按硬单条上限物理切，避免一次切出
+            # 多于剩余段数的块；行内代码/链接由 _hard_split_overlong 保护。
+            chunks = _hard_split_overlong(current, max_chars)
+            if len(chunks) > remaining:
+                # 原子段本身超长时退到均摊切一刀，保证推进。
+                cut = min(max_chars, max(share, min_position))
+                if cut <= 0 or cut >= len(current):
+                    return None
+                parts.append(current[:cut].strip())
+                current = current[cut:].lstrip()
+                remaining -= 1
+                continue
             if len(chunks) <= 1:
                 return None
             parts.extend(chunks[:-1])
             current = chunks[-1]
             remaining -= len(chunks) - 1
-            if remaining < 1:
-                return None
             continue
         head = current[:position].strip()
         tail = current[position:].lstrip()
@@ -440,7 +496,7 @@ def _repack_within_caps(
 
 
 def _is_unsplittable_segment(segment: str) -> bool:
-    """Return True for protected JSON/Markdown segments that must not be cut."""
+    """Return True for protected JSON/Markdown/protocol-marker segments that must not be cut."""
     stripped = str(segment or "").strip()
     if not stripped:
         return True
@@ -448,7 +504,32 @@ def _is_unsplittable_segment(segment: str) -> bool:
         is_action_only_text(stripped)
         or is_non_natural_language(stripped)
         or is_markdown_document(stripped)
+        or _is_protocol_marker_segment(stripped)
     )
+
+
+def _attach_protocol_marker_segments(segments: list[str]) -> list[str]:
+    """把纯协议标记片段并入相邻正文，保证标记不单独成条。
+
+    句末标记并入前一段末尾；段首标记作为前缀并入下一段开头。前一段是
+    受保护块时不直接追加（避免破坏围栏行），改挂到下一段开头。
+    """
+    result: list[str] = []
+    pending_prefix = ""
+    for segment in segments:
+        if _is_protocol_marker_segment(segment):
+            if result and not has_protected_block(result[-1]):
+                result[-1] = _join_adjacent(result[-1], segment)
+            else:
+                pending_prefix = _join_adjacent(pending_prefix, segment)
+            continue
+        if pending_prefix:
+            segment = _join_adjacent(pending_prefix, segment)
+            pending_prefix = ""
+        result.append(segment)
+    if pending_prefix:
+        result.append(pending_prefix)
+    return result
 
 
 def _ends_with_force_symbol(text: str, symbols: list[str] | None) -> bool:
@@ -481,6 +562,8 @@ def merge_short_tail_segment(
     tail = segments[-1].strip()
     previous = segments[-2].strip()
     if not tail or len(tail) > threshold:
+        return list(segments)
+    if _ends_with_paragraph_break(segments[-2]):
         return list(segments)
     if _ends_with_force_symbol(previous, force_split_symbols):
         return list(segments)
@@ -531,6 +614,63 @@ def apply_no_split_boundaries(
     return result
 
 
+def _atom_local_index(
+    atoms: list[str], token_prefix: str, token_number: int
+) -> int | None:
+    """占位符在本批 atoms 中的下标；不属于本批（外层掩码）时返回 None。"""
+    token_ids = getattr(atoms, "token_ids", None)
+    if token_ids is not None:
+        try:
+            return token_ids.index(token_number)
+        except ValueError:
+            return None
+    atom_prefix = getattr(atoms, "prefix", "A")
+    if token_prefix != atom_prefix:
+        return None
+    if 0 <= token_number < len(atoms):
+        return token_number
+    return None
+
+
+def _split_by_symbols_outside_atoms(text: str, symbols: list[str]) -> list[str]:
+    """按强制符号切分文本，行内原子占位符作为整体不参与匹配。
+
+    _force_split_by_symbols 会把行内代码/链接/URL/CQ 掩码成含 ``A`` 与数字
+    的占位符，再在掩码文本上查找符号；若配置的符号本身是 ``A``、数字或
+    ``\\x00``，占位符会被命中并切断。这里先切出占位符，只在普通文本块上
+    调用符号切分，再把原子按原顺序拼回，保证原文不变。
+    """
+    masked, atoms = _mask_inline_atoms(text)
+    if not atoms and not _ATOM_PLACEHOLDER_RE.search(masked):
+        return _force_split_by_symbols(text, symbols)
+
+    pieces: list[str] = []
+    current = ""
+    cursor = 0
+    for match in _ATOM_PLACEHOLDER_RE.finditer(masked):
+        chunk = masked[cursor : match.start()]
+        if chunk:
+            split_parts = _force_split_by_symbols(chunk, symbols)
+            current += split_parts[0]
+            for part in split_parts[1:]:
+                pieces.append(current)
+                current = part
+        atom_index = _atom_local_index(atoms, match.group(1), int(match.group(2)))
+        # 不属于本批的占位符来自外层掩码，原样保留交给外层还原。
+        current += match.group(0) if atom_index is None else atoms[atom_index]
+        cursor = match.end()
+    tail = masked[cursor:]
+    if tail:
+        split_parts = _force_split_by_symbols(tail, symbols)
+        current += split_parts[0]
+        for part in split_parts[1:]:
+            pieces.append(current)
+            current = part
+    if current:
+        pieces.append(current)
+    return pieces or [text]
+
+
 def apply_force_split_to_segments(
     segments: list[str],
     symbols: list[str] | None,
@@ -547,7 +687,7 @@ def apply_force_split_to_segments(
         if _is_unsplittable_segment(segment) or has_protected_block(segment):
             result.append(segment)
             continue
-        result.extend(_force_split_by_symbols(segment, symbols))
+        result.extend(_split_by_symbols_outside_atoms(segment, symbols))
     return result
 
 
@@ -556,14 +696,7 @@ def force_split_outside_inline_atoms(
     symbols: list[str] | None,
 ) -> list[str]:
     """按强制符号切分，行内代码/链接/URL 内的同名符号不参与切分。"""
-    if not symbols:
-        return list(segments)
-    result: list[str] = []
-    for segment in segments:
-        masked, atoms = _mask_inline_atoms(segment)
-        for piece in apply_force_split_to_segments([masked], symbols):
-            result.append(_restore_inline_atoms(piece, atoms))
-    return result
+    return apply_force_split_to_segments(segments, symbols)
 
 
 def _is_symbol_only_piece(segment: str, symbols: list[str]) -> bool:
@@ -608,6 +741,17 @@ def attach_symbol_only_pieces(
     attached: list[str] = []
     index = 0
     total = len(segments)
+    # 首段没有前一段可挂：收集连续纯符号前缀，整体并入下一段开头。
+    if total and _is_symbol_only_piece(segments[0], symbols):
+        leading = ""
+        while index < total and _is_symbol_only_piece(segments[index], symbols):
+            leading += segments[index]
+            index += 1
+        if index < total:
+            attached.append(leading + segments[index])
+            index += 1
+        else:
+            attached.append(leading)
     while index < total:
         segment = segments[index]
         if attached and _is_symbol_only_piece(segment, symbols):
@@ -629,11 +773,42 @@ def attach_symbol_only_pieces(
     return attached
 
 
+def _adjust_cut_outside_atom(masked: str, cut: int) -> int:
+    """切点落在行内原子占位符内部时，退到占位符之前（占位符在行首则之后）。"""
+    for match in _ATOM_PLACEHOLDER_RE.finditer(masked):
+        if match.start() < cut < match.end():
+            return match.start() if match.start() > 0 else match.end()
+    return cut
+
+
 def _hard_split_overlong(segment: str, max_chars: int) -> list[str]:
-    """Split a long ordinary segment at punctuation or whitespace."""
+    """Split a long ordinary segment at punctuation or whitespace.
+
+    行内代码、链接与裸 URL 先整体掩码，切点落在原子内部时退到原子之外，
+    保证这些内容不会被从中间切断；单个原子本身超过上限时整段保留。
+    """
     if max_chars <= 0:
         # 上限为 0 表示不限制；此处必须提前返回，否则下面的循环不会推进。
         return [segment]
+    masked, atoms = _mask_inline_atoms(segment)
+    if atoms or _ATOM_PLACEHOLDER_RE.search(masked):
+        parts: list[str] = []
+        remaining = masked
+        while len(remaining) > max_chars:
+            cut = max_chars
+            for separator in ("\n", "，", ",", "、", "；", ";", "。", "！", "？", " "):
+                idx = remaining.rfind(separator, 0, cut)
+                if idx > max_chars // 2:
+                    cut = idx + len(separator)
+                    break
+            cut = _adjust_cut_outside_atom(remaining, cut)
+            if cut <= 0 or cut >= len(remaining):
+                break
+            parts.append(_restore_inline_atoms(remaining[:cut].strip(), atoms))
+            remaining = remaining[cut:].strip()
+        if remaining:
+            parts.append(_restore_inline_atoms(remaining, atoms))
+        return parts or [segment]
     parts = []
     remaining = segment
     while len(remaining) > max_chars:

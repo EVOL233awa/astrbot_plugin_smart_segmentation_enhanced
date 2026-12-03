@@ -51,15 +51,47 @@ class TestLinearDelayUnchanged(unittest.TestCase):
         self.assertEqual(with_extra, expected)
 
     def test_clamped_to_zero_and_max(self):
-        # linear 无抖动：空文本间隔为 0，超长文本钳到 delay_max。
-        self.assertEqual(calculate_send_delay("", 0.0, 0.0, 1.0), 0.0)
+        # linear 也保底 1 秒：空文本不会变成 0 延迟；超长文本钳到 delay_max。
+        self.assertEqual(calculate_send_delay("", 0.0, 0.0, 1.0), 1.0)
         self.assertEqual(calculate_send_delay("很长的文本" * 100, 1.0, 1.0, 2.0), 2.0)
+
+    def test_linear_floors_at_one_second_below_cap(self):
+        """D-22：delay_max 低于默认下限时，linear 也按 1 秒风控下限发送。"""
+        self.assertEqual(calculate_send_delay("好。", 0.0, 0.0, 0.5), 1.0)
+
+    def test_min_send_delay_configurable(self):
+        """D-22：最低发送间隔可由配置覆盖，0 表示关闭保底。"""
+        self.assertEqual(
+            calculate_send_delay("好。", 0.0, 0.0, 0.5, min_delay_seconds=0.3),
+            0.3,
+        )
+        self.assertEqual(
+            calculate_send_delay("好。", 0.0, 0.0, 0.5, min_delay_seconds=0.0),
+            0.0,
+        )
+        self.assertEqual(
+            calculate_send_delay(
+                "好。",
+                0.4,
+                0.0,
+                2.0,
+                strategy="smart",
+                previous_segment="！?!",
+                min_delay_seconds=0.2,
+                jitter_max_seconds=0.0,
+                smart_increase_symbols=["……"],
+                smart_increase_seconds=0.3,
+                smart_decrease_symbols=["！", "？！"],
+                smart_decrease_seconds=0.3,
+            ),
+            0.2,
+        )
 
     def test_smart_jitter_configurable(self):
         """smart 抖动可配置：jitter=0 时输出确定，jitter>0 时有随机余量。"""
         previous = "让我再想想……"
         segment = "一段超过十二个字符的普通长段文本。"
-        # 抖动关闭：顶格长段恒为 2.0 + 0.3 = 2.30
+        # 抖动关闭：基础顶到 2.0 后加 +0.3 修正，被最高发送延迟钳回 2.0
         for _ in range(10):
             delay = calculate_send_delay(
                 segment,
@@ -74,8 +106,8 @@ class TestLinearDelayUnchanged(unittest.TestCase):
                 smart_decrease_symbols=["！"],
                 smart_decrease_seconds=0.3,
             )
-            self.assertEqual(delay, 2.3)
-        # 默认抖动 0.15 在钳制前加入，顶格长段被钳平，修正后仍恒为 2.30
+            self.assertEqual(delay, 2.0)
+        # 抖动加在钳制之前：顶格长段同样被钳平为 2.0
         for _ in range(10):
             delay = calculate_send_delay(
                 segment,
@@ -90,10 +122,10 @@ class TestLinearDelayUnchanged(unittest.TestCase):
                 smart_decrease_seconds=0.3,
                 smart_decrease_symbols=["！"],
             )
-            self.assertEqual(delay, 2.3)
+            self.assertEqual(delay, 2.0)
 
-    def test_smart_symbol_adjustment_floats_above_delay_max(self):
-        """smart 符号修正在 delay_max 之上叠加：长段「……后多等」可感知。"""
+    def test_smart_symbol_adjustment_clamped_by_delay_max(self):
+        """smart 符号修正不能越过 delay_max：上限对两种策略都是绝对值。"""
         import random
 
         previous = "让我再想想……"
@@ -112,8 +144,7 @@ class TestLinearDelayUnchanged(unittest.TestCase):
                 smart_decrease_symbols=["！"],
                 smart_decrease_seconds=0.3,
             )
-            # 抖动加在钳制之前：顶格长段钳制后恒为 2.0，+0.3 修正后恒为 2.30
-            self.assertEqual(delay, 2.3)
+            self.assertEqual(delay, 2.0)
 
     def test_smart_floors_at_one_second(self):
         """smart 的符号修正（含多重减少）叠加后间隔不低于 1s（风控下限）。"""
@@ -321,8 +352,24 @@ class TestPendingFollowUpPreviousSegment(unittest.IsolatedAsyncioTestCase):
         # 首条补发的上一段是已发送的首段
         self.assertEqual(calls[0]["previous_segment"], "第一段……")
         self.assertEqual(calls[0]["strategy"], "smart")
+        self.assertEqual(calls[0]["min_delay_seconds"], 1.0)
         # 后续补发的上一段是循环中的前一条
         self.assertEqual(calls[1]["previous_segment"], "第二段。")
+
+    def test_register_pending_snapshots_min_send_delay(self):
+        """D-22：登记补发时快照最低发送间隔，后台任务不受中途配置变更影响。"""
+        plugin = SmartSegmentationPlugin(
+            FakeContext(), {"enabled": True, "min_send_delay": 0.4}
+        )
+        settings = plugin._get_settings()
+        self.assertIsNotNone(settings)
+        pending_id = plugin._register_pending_follow_up(
+            session="s",
+            segments=["第二段。"],
+            settings=settings,
+        )
+        pending = plugin._pending_follow_ups[pending_id]
+        self.assertEqual(pending.min_send_delay, 0.4)
 
     async def test_linear_pending_ignores_previous(self):
         plugin, pending = self._make_plugin_and_pending(strategy="linear")
@@ -385,6 +432,23 @@ class TestSmartDelayConfigSanitize(unittest.TestCase):
         settings = plugin._get_settings()
         self.assertEqual(settings.delay_strategy, "linear")
 
+    def test_min_send_delay_sanitize(self):
+        """D-22：最低发送间隔默认 1 秒，非法值回落，超范围钳到 0–5 秒。"""
+        settings = self._make_plugin({"enabled": True})._get_settings()
+        self.assertEqual(settings.min_send_delay, 1.0)
+        settings = self._make_plugin(
+            {"enabled": True, "min_send_delay": 0.4}
+        )._get_settings()
+        self.assertEqual(settings.min_send_delay, 0.4)
+        settings = self._make_plugin(
+            {"enabled": True, "min_send_delay": 99}
+        )._get_settings()
+        self.assertEqual(settings.min_send_delay, 5.0)
+        settings = self._make_plugin(
+            {"enabled": True, "min_send_delay": "nan"}
+        )._get_settings()
+        self.assertEqual(settings.min_send_delay, 1.0)
+
     def test_warned_only_once(self):
         plugin = self._make_plugin(
             {
@@ -415,12 +479,27 @@ class TestSmartDelaySchema(unittest.TestCase):
         self.assertEqual(strategy["type"], "string")
         self.assertEqual(strategy["default"], "linear")
         self.assertEqual(strategy["options"], ["linear", "smart"])
-        self.assertEqual(schema["delay_base"]["default"], 1.3)
+        self.assertEqual(strategy.get("labels"), ["线性", "灵动"])
+        follow = schema["follow_up_mode"]
+        self.assertEqual(follow["options"], ["serial", "interrupt"])
+        self.assertEqual(follow.get("labels"), ["串行", "打断"])
+        self.assertEqual(schema["delay_base"]["default"], 1.0)
         jitter = schema.get("jitter_max_seconds")
         self.assertIsInstance(jitter, dict)
         self.assertEqual(jitter.get("type"), "float")
-        self.assertEqual(jitter.get("default"), 0.15)
+        self.assertEqual(jitter.get("default"), 0.1)
         self.assertEqual(jitter.get("condition"), {"delay_strategy": "smart"})
+        self.assertIn("最高发送延迟", jitter.get("hint", ""))
+        delay_max = schema["delay_max"]
+        self.assertEqual(delay_max.get("default"), 2.5)
+        self.assertIn("不超过此值", delay_max.get("hint", ""))
+        self.assertIn("最低发送间隔", delay_max.get("hint", ""))
+        min_delay = schema.get("min_send_delay")
+        self.assertIsInstance(min_delay, dict)
+        self.assertEqual(min_delay.get("type"), "float")
+        self.assertEqual(min_delay.get("default"), 1.0)
+        self.assertIn("不低于此值", min_delay.get("hint", ""))
+        self.assertIn("设为 0", min_delay.get("hint", ""))
 
         expected = {
             "smart_delay_increase_symbols": (["……", "...", "...?"], None),

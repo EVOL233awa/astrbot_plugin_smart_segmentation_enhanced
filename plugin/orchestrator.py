@@ -118,7 +118,17 @@ class OrchestrationMixin:
         )
         raw_text = str(getattr(response, "completion_text", "") or "").strip()
         if not raw_text:
-            return [text]
+            logger.warning(
+                "智能分段模型返回为空，本条改走本地切分: %s",
+                text[:40],
+            )
+            return local_fallback_split(
+                text,
+                settings.max_segments,
+                settings.max_chars_per_segment,
+                pause_min_chars=settings.ellipsis_pause_min_chars,
+                **self._split_option_kwargs(settings),
+            )
 
         options = self._split_option_kwargs(settings)
         options["force_split_symbols"] = _mask_force_symbols(
@@ -151,7 +161,9 @@ class OrchestrationMixin:
         # 还原后单独成段的 | 是原文内容，不是分隔符：挂回相邻段，避免一条只有 |
         # 的气泡（分段的 | 分隔符在解析阶段已被剥掉）。
         restored = attach_symbol_only_pieces(restored, ["|"])
-        if "|" in text and _pipe_is_force_symbol(settings.force_split_symbols):
+        if _pipe_is_force_symbol(settings.force_split_symbols) and any(
+            unicodedata.normalize("NFKC", char) == "|" for char in text
+        ):
             # 掩码阶段把 | 换成了占位符，解析器内的强制再切分看不到它；
             # 还原后补做一次，次序与本地路径一致（切分 → 符号段挂回 → 长度约束）。
             restored = force_split_outside_inline_atoms(restored, ["|"])
@@ -161,12 +173,14 @@ class OrchestrationMixin:
                 max_segments=settings.max_segments,
                 max_chars_per_segment=settings.max_chars_per_segment,
                 pause_min_chars=settings.ellipsis_pause_min_chars,
+                remove_thinking=settings.strip_thinking_tags,
             )
             if settings.merge_short_tail:
                 restored = merge_short_tail_segment(
                     restored,
                     settings.max_chars_per_segment,
                     settings.short_tail_threshold,
+                    force_split_symbols=settings.force_split_symbols,
                 )
         return restored
 
@@ -174,6 +188,7 @@ class OrchestrationMixin:
     def _repair_expanded_segments(
         segments: list[str],
         pause_min_chars: int,
+        remove_thinking: bool = True,
     ) -> list[str]:
         """锚点还原后的文本段补齐本地切分，与普通 LLM 路径同口径。
 
@@ -188,6 +203,7 @@ class OrchestrationMixin:
             for part in expand_under_split_natural_segments(
                 [segment],
                 pause_min_chars=pause_min_chars,
+                remove_thinking=remove_thinking,
             ):
                 repaired.extend(
                     split_segments_at_bracket_boundaries([part], max_segments=0)
@@ -245,6 +261,14 @@ class OrchestrationMixin:
             )
             if not expanded:
                 raise ValueError("锚点校验未通过或重建失败")
+            # 与普通 LLM 路径同口径：占位符被模型切开时还原不完整，
+            # 宁可丢分段不丢字符，整条改走本地切分。
+            if sum(segment.count("|") for segment in expanded) != text.count("|"):
+                logger.warning(
+                    "智能分段锚点路径管道符占位还原不完整，本条改走本地切分: %s",
+                    text[:40],
+                )
+                return _local_fallback()
         except Exception as exc:
             logger.warning("智能分段锚点路径失败，已降级本地切分: %s", exc)
             return _local_fallback()
@@ -253,6 +277,7 @@ class OrchestrationMixin:
         expanded = self._repair_expanded_segments(
             expanded,
             settings.ellipsis_pause_min_chars,
+            remove_thinking=settings.strip_thinking_tags,
         )
         # 还原域后处理：与普通 LLM 路径语义一致（软约束在硬上限之前）。
         final = apply_no_split_boundaries(
@@ -262,12 +287,16 @@ class OrchestrationMixin:
         )
         final = force_split_outside_inline_atoms(final, settings.force_split_symbols)
         # 与普通/local 路径一致：强制切出的纯符号片段挂回相邻段，避免裸 | 气泡。
-        final = attach_symbol_only_pieces(final, settings.force_split_symbols)
+        final = attach_symbol_only_pieces(
+            final,
+            ["|", *settings.force_split_symbols],
+        )
         final = stabilize_segment_lengths(
             final,
             max_segments=settings.max_segments,
             max_chars_per_segment=settings.max_chars_per_segment,
             pause_min_chars=settings.ellipsis_pause_min_chars,
+            remove_thinking=settings.strip_thinking_tags,
         )
         if settings.merge_short_tail:
             final = merge_short_tail_segment(

@@ -324,7 +324,7 @@ class TestThinkingSetting(unittest.TestCase):
 
 
 class TestFollowUpPlatforms(unittest.TestCase):
-    """B1-1：QQ 官方补发由配置控制；其他受限平台始终整条发送。"""
+    """B1-1/D-01：QQ 官方补发由配置控制；企业微信按实际配置判定可否补发。"""
 
     class _Event:
         def __init__(self, name: str):
@@ -332,6 +332,17 @@ class TestFollowUpPlatforms(unittest.TestCase):
 
         def get_platform_name(self) -> str:
             return self._name
+
+    class _Platform:
+        def __init__(
+            self,
+            config: dict | None = None,
+            agent_id: str | None = None,
+            webhook_client: object | None = None,
+        ) -> None:
+            self.config = dict(config or {})
+            self.agent_id = agent_id
+            self.webhook_client = webhook_client
 
     def test_qq_official_default_off(self):
         settings = SegmentationSettings()
@@ -363,6 +374,72 @@ class TestFollowUpPlatforms(unittest.TestCase):
         self.assertTrue(
             SmartSegmentationPlugin._platform_supports_follow_up(
                 self._Event("aiocqhttp"), settings
+            )
+        )
+
+    def test_wecom_non_kf_with_agent_allowed(self):
+        settings = SegmentationSettings()
+        self.assertTrue(
+            SmartSegmentationPlugin._platform_supports_follow_up(
+                self._Event("wecom"),
+                settings,
+                self._Platform({"kf_name": ""}, agent_id="agent-1"),
+            )
+        )
+
+    def test_wecom_kf_mode_blacklisted(self):
+        settings = SegmentationSettings()
+        self.assertFalse(
+            SmartSegmentationPlugin._platform_supports_follow_up(
+                self._Event("wecom"),
+                settings,
+                self._Platform({"kf_name": "客服"}, agent_id="agent-1"),
+            )
+        )
+
+    def test_wecom_without_agent_blacklisted(self):
+        settings = SegmentationSettings()
+        self.assertFalse(
+            SmartSegmentationPlugin._platform_supports_follow_up(
+                self._Event("wecom"),
+                settings,
+                self._Platform({"kf_name": ""}),
+            )
+        )
+
+    def test_wecom_ai_bot_with_webhook_allowed(self):
+        settings = SegmentationSettings()
+        self.assertTrue(
+            SmartSegmentationPlugin._platform_supports_follow_up(
+                self._Event("wecom_ai_bot"),
+                settings,
+                self._Platform(
+                    {"msg_push_webhook_url": "https://example.invalid/hook"},
+                    webhook_client=object(),
+                ),
+            )
+        )
+
+    def test_wecom_ai_bot_webhook_client_missing_blacklisted(self):
+        settings = SegmentationSettings()
+        self.assertFalse(
+            SmartSegmentationPlugin._platform_supports_follow_up(
+                self._Event("wecom_ai_bot"),
+                settings,
+                self._Platform(
+                    {"msg_push_webhook_url": "https://example.invalid/hook"},
+                    webhook_client=None,
+                ),
+            )
+        )
+
+    def test_wecom_ai_bot_without_webhook_blacklisted(self):
+        settings = SegmentationSettings()
+        self.assertFalse(
+            SmartSegmentationPlugin._platform_supports_follow_up(
+                self._Event("wecom_ai_bot"),
+                settings,
+                self._Platform({"msg_push_webhook_url": ""}),
             )
         )
 

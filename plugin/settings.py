@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import math
 import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
@@ -26,11 +27,14 @@ class SegmentationSettings:
     temperature: float = 0.3
     max_tokens: int = 600
     timeout_seconds: float = 10.0
-    delay_base: float = 1.3
-    delay_per_char: float = 0.05
-    delay_max: float = 2.0
+    delay_base: float = 1.0
+    delay_per_char: float = 0.025
+    # 两种延迟策略共用的最高发送间隔（绝对值上限）。
+    delay_max: float = 2.5
+    # 两种延迟策略共用的最低发送间隔（风控）；0 表示关闭保底。
+    min_send_delay: float = 1.0
     delay_strategy: str = "linear"
-    jitter_max_seconds: float = 0.15
+    jitter_max_seconds: float = 0.1
     smart_increase_symbols: list[str] = field(
         default_factory=lambda: ["……", "...", "...?"]
     )
@@ -53,9 +57,12 @@ class SegmentationSettings:
     no_split_around: list[str] = field(default_factory=list)
     merge_short_tail: bool = False
     short_tail_threshold: int = 2
-    # 同会话新消息到来时，旧回复剩余分段按该间隔尽快发完。
+    # 同会话新消息到来时：serial 等旧回复补发完再发新回复；
+    # interrupt 取消旧补发并丢弃未发送分段。
+    follow_up_mode: str = "serial"
+    # 仅 serial 模式：同会话新消息到来时，旧回复剩余分段按该间隔尽快发完。
     fast_forward_enabled: bool = True
-    fast_forward_delay: float = 0.2
+    fast_forward_delay: float = 0.25
 
 
 class SettingsMixin:
@@ -119,10 +126,10 @@ class SettingsMixin:
         explicit_segmenter = str(
             self._get_config_value("segmenter", "") or ""
         ).strip()
-        if legacy_use_local and explicit_segmenter == "llm":
-            # 旧键仍是默认 true、新键已被显式改成 llm：尊重用户选择。
-            # 否则首次迁移会把 WebUI 的修改静默写回 local。
-            segmenter = "llm"
+        if explicit_segmenter in {"local", "llm"}:
+            # 新键已被显式保存（local 或 llm）时优先尊重用户选择，
+            # 避免首次迁移把 WebUI 的修改静默写回旧键推导值。
+            segmenter = explicit_segmenter
         else:
             segmenter = "local" if legacy_use_local else "llm"
         try:
@@ -160,6 +167,11 @@ class SettingsMixin:
         ).strip()
         if delay_strategy not in {"linear", "smart"}:
             delay_strategy = "linear"
+        follow_up_mode = str(
+            self._get_config_value("follow_up_mode", "serial") or "serial"
+        ).strip()
+        if follow_up_mode not in {"serial", "interrupt"}:
+            follow_up_mode = "serial"
         smart_increase = self._as_str_list(
             self._get_config_value(
                 "smart_delay_increase_symbols", ["……", "...", "...?"]
@@ -238,6 +250,7 @@ class SettingsMixin:
                 0,
                 self._as_int(self._get_config_value("short_tail_threshold", 2), 2),
             ),
+            follow_up_mode=follow_up_mode,
             fast_forward_enabled=self._as_bool(
                 self._get_config_value("fast_forward_enabled", True),
                 True,
@@ -246,8 +259,8 @@ class SettingsMixin:
             fast_forward_delay=min(
                 2.0,
                 max(0.05, self._as_float(
-                    self._get_config_value("fast_forward_delay", 0.2),
-                    0.2,
+                    self._get_config_value("fast_forward_delay", 0.25),
+                    0.25,
                 )),
             ),
             markdown_clean_mode=self._as_markdown_clean_mode(
@@ -279,25 +292,36 @@ class SettingsMixin:
             ),
             delay_base=max(
                 0.0,
-                self._as_float(self._get_config_value("delay_base", 1.3), 1.3),
+                self._as_float(self._get_config_value("delay_base", 1.0), 1.0),
             ),
             delay_per_char=max(
                 0.0,
                 self._as_float(
-                    self._get_config_value("delay_per_char", 0.05),
-                    0.05,
+                    self._get_config_value("delay_per_char", 0.025),
+                    0.025,
                 ),
             ),
             delay_max=max(
                 0.0,
-                self._as_float(self._get_config_value("delay_max", 2.0), 2.0),
+                self._as_float(self._get_config_value("delay_max", 2.5), 2.5),
+            ),
+            # 与面板滑杆一致：0 秒可关闭保底，5 秒上限。
+            min_send_delay=min(
+                5.0,
+                max(
+                    0.0,
+                    self._as_float(
+                        self._get_config_value("min_send_delay", 1.0),
+                        1.0,
+                    ),
+                ),
             ),
             delay_strategy=delay_strategy,
             jitter_max_seconds=max(
                 0.0,
                 self._as_float(
-                    self._get_config_value("jitter_max_seconds", 0.15),
-                    0.15,
+                    self._get_config_value("jitter_max_seconds", 0.1),
+                    0.1,
                 ),
             ),
             smart_increase_symbols=smart_increase,
@@ -320,11 +344,8 @@ class SettingsMixin:
 
     @staticmethod
     def _smart_symbol_key(symbol: Any) -> str:
-        """smart 延迟符号的等价键：NFKC 全半角等价，省略号长度归一。"""
-        normalized = unicodedata.normalize("NFKC", str(symbol)).strip()
-        if normalized and set(normalized) <= {".", "…"}:
-            return "..."
-        return normalized
+        """smart 延迟符号的等价键：NFKC 全半角等价，省略号按长度区分。"""
+        return unicodedata.normalize("NFKC", str(symbol)).strip()
 
     def _warn_smart_delay_once(self, key: str, message: str, *args: Any) -> None:
         """同一类 smart 延迟配置问题只警告一次，避免每条消息刷屏。"""
@@ -361,9 +382,12 @@ class SettingsMixin:
     def _as_float(value: Any, default: float) -> float:
         """将输入值转换为浮点数，若失败则安全降级到默认值。"""
         try:
-            return float(value)
-        except (TypeError, ValueError):
+            converted = float(value)
+        except (TypeError, ValueError, OverflowError):
             return default
+        if not math.isfinite(converted):
+            return default
+        return converted
 
     @staticmethod
     def _as_markdown_clean_mode(value: Any, default: str) -> str:

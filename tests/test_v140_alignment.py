@@ -173,11 +173,25 @@ class TestToolLoopPipeline(unittest.IsolatedAsyncioTestCase):
         plugin = SmartSegmentationPlugin(FakeContext(), dict(config or USER_CONFIG))
         event = FakeEvent("s", FakeResult(outbound))
         await plugin.on_llm_response(event, FakeLLMResponse(final_text))
+        prepared_extra = event.extra.get("smart_segmentation_prepared_segments")
+        self.assertIsInstance(
+            prepared_extra,
+            dict,
+            "预处理未命中：事件级分段缓存缺失，后续断言会退化为本地兜底",
+        )
+        self.assertTrue(prepared_extra.get("segments"))
         await plugin.on_decorating_result(event)
         pending_id = event.extra.get("smart_segmentation_pending_id")
+        self.assertIsNotNone(pending_id, "首段替换后未登记补发队列")
         first = event.result.chain[0].text
         pending = plugin._pending_follow_ups.get(pending_id)
+        self.assertIsNotNone(pending, "补发队列条目不存在")
         follow_up = list(pending.segments) if pending else []
+        self.assertGreaterEqual(
+            len([first] + follow_up),
+            2,
+            "预处理结果没有形成多条分段",
+        )
         await plugin.terminate()
         return first, follow_up, event
 
@@ -321,28 +335,6 @@ class TestHardeningRegression(unittest.TestCase):
             for seg in segments:
                 self.assertTrue(seg.strip())
 
-    def test_negative_cache_not_swallowing_text_via_greedy(self):
-        """负向缓存条目不参与拼合：skip 后缀场景不丢字。"""
-        plugin = SmartSegmentationPlugin(FakeContext(), {"enabled": True})
-        first = "（翻开记录板，找到对应条目）"
-        second = "帖子的内容大概是讲记忆机制的，取件码先入工作记忆，内容后入。"
-        # 轮1：LLM 调用失败 → skip 负缓存（segments 为空）
-        plugin._store_skip_segment("s", first)
-        # 轮2：正常预处理
-        plugin._store_prepared_segments("s", second, [second])
-        segments = plugin._pop_prepared_segments(
-            "s",
-            first + second,
-            min_length=12,
-            max_segments=12,
-            max_chars_per_segment=180,
-        )
-        self.assertIsNotNone(segments)
-        self.assertEqual(
-            normalize_content_key("".join(segments)),
-            normalize_content_key(first + second),
-        )
-
     def test_force_merge_no_blank_line_between_action_and_text(self):
         """强制合并时动作段与正文连排，段内不出现空行（线上 23:16 场景）。"""
         from astrbot_plugin_smart_segmentation_enhanced.segmentation import (
@@ -377,6 +369,35 @@ class TestHardeningRegression(unittest.TestCase):
             normalize_content_key(merged[0]),
             normalize_content_key("".join(segments)),
         )
+
+
+class TestLlmFailureFallback(unittest.IsolatedAsyncioTestCase):
+    """D-23：LLM 失败不写负缓存，装饰阶段由本地切分兜底。"""
+
+    async def test_llm_failure_leaves_no_negative_cache_and_falls_back_local(self):
+        text = "第一句话内容比较长。第二句话内容也比较长。第三句话结束。"
+        plugin = SmartSegmentationPlugin(
+            FakeContext(),
+            {
+                "enabled": True,
+                "segmenter": "llm",
+                "provider_id": "missing-provider",
+                "min_length": 5,
+            },
+        )
+        event = FakeEvent("s", FakeResult(text))
+        await plugin.on_llm_response(event, FakeLLMResponse(text))
+        self.assertEqual(plugin._prepared_segments, {})
+        segments = plugin._pop_prepared_segments(
+            "s",
+            text,
+            min_length=5,
+            max_segments=12,
+            max_chars_per_segment=180,
+        )
+        self.assertIsNotNone(segments)
+        self.assertGreaterEqual(len(segments), 2)
+        await plugin.terminate()
 
 
 if __name__ == "__main__":

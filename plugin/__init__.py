@@ -5,13 +5,14 @@
 
 - ``settings``：配置读取、清洗与 segmenter 迁移；
 - ``prepared_store``：预处理分段缓存、对齐自愈与事件直取；
-- ``follow_up``：补发引擎、会话串行锁与后台任务追踪；
+- ``follow_up``：补发引擎、会话串行锁、后台任务追踪与打断历史回写；
 - ``orchestrator``：LLM 切分编排、锚点路径与 provider 解析。
 
-各 Mixin 仅通过类级注解声明自己读写的实例属性（赋值统一发生在
-main 的 ``__init__``），模块之间不互相导入，依赖方向单向指向
-``segmentation/`` 逻辑包；本 ``__init__`` 只存放跨模块共享的常量，
-不导入子模块，避免循环依赖。
+各 Mixin 通过类级注解声明自己读写的实例属性：多数状态在 main 的
+``__init__`` 初始化，运行期状态（如补发任务句柄）由所属 Mixin 自行维护。
+``settings`` 是各 Mixin 共享的配置类型模块，其余子模块彼此不导入，
+依赖方向指向 ``segmentation/`` 逻辑包；本 ``__init__`` 只存放跨模块共享的
+常量，不导入子模块，避免循环依赖。
 """
 from __future__ import annotations
 

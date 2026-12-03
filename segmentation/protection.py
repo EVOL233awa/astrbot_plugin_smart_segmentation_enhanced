@@ -26,8 +26,9 @@ _MD_TABLE_DELIM_RE = re.compile(
 _MD_LIST_LINE_RE = re.compile(r"^([-*+]|\d+\.)\s")
 
 
-# > 后允许空格、正文、加粗等 Markdown 语法；排除 >_< / >< 这类颜文字。
-_MD_QUOTE_RE = re.compile(r"^>(?![_<])")
+# > 后允许空白、ASCII 字母、汉字或中文引号开头；`>ω<`、`>3<`、`>///<`
+# 这类颜文字不以这些字符开头，不按引用处理。
+_MD_QUOTE_RE = re.compile(r"^>(?=\s|[A-Za-z\u4e00-\u9fff「『《【])")
 
 
 # Setext 一级标题下划线。只认 = 形式，--- 继续按分隔线处理，
@@ -138,15 +139,10 @@ def _consume_code_fence(lines: list[str], start: int) -> tuple[list[str], int]:
             stripped = line.lstrip()
             open_match = _FENCE_RE.match(stripped)
             if open_match is not None and open_match.group(1)[0] == fence_char:
-                open_len = len(open_match.group(1))
-                inner_info = stripped[open_match.end():]
-                # 同长度且自带容器信息（第二个 ````markdown）分不清内外层，按内容处理；
-                # 语言标签围栏（```python）在不超过栈顶长度时算容器内的嵌套块。
-                if open_len < stack[-1] or (
-                    not _fence_is_nested_container(inner_info)
-                    and open_len <= stack[-1]
-                ):
-                    stack.append(open_len)
+                # markdown/md 容器内的同字符围栏（含同长度、同 info 的
+                # ```markdown）都按嵌套层处理，闭合时逐层弹出，避免内层
+                # 闭合提前结束外层。
+                stack.append(len(open_match.group(1)))
         block.append(line)
         index += 1
     return block, index
@@ -183,6 +179,45 @@ def _consume_table(lines: list[str], start: int) -> tuple[list[str], int]:
     while index < len(lines) and _is_table_row(lines[index]):
         block.append(lines[index])
         index += 1
+    return block, index
+
+
+def _is_indented_code_line(line: str) -> bool:
+    """是否为 CommonMark 四空格/制表符缩进行。"""
+    return line.startswith("    ") or line.startswith("\t")
+
+
+def _is_indented_code_start(lines: list[str], index: int) -> bool:
+    """判断缩进行是否开启独立代码块，而不是列表项的缩进续行。
+
+    缩进代码块不能打断段落，必须位于文首或空行之后；向上回溯到最近的
+    非空行，若那是列表项，则当前缩进属于列表续行，不按代码块处理。
+    """
+    line = lines[index]
+    if not line.strip() or not _is_indented_code_line(line):
+        return False
+    if index > 0 and lines[index - 1].strip():
+        # 紧贴在正文后的缩进行是普通续行，不是代码块。
+        return False
+    scan = index - 1
+    while scan >= 0 and not lines[scan].strip():
+        scan -= 1
+    if scan >= 0 and _MD_LIST_LINE_RE.match(lines[scan].strip()) is not None:
+        return False
+    return True
+
+
+def _consume_indented_code(lines: list[str], start: int) -> tuple[list[str], int]:
+    """消费连续缩进代码块，允许块内空行。"""
+    block = [lines[start]]
+    index = start + 1
+    while index < len(lines):
+        line = lines[index]
+        if not line.strip() or _is_indented_code_line(line):
+            block.append(line)
+            index += 1
+            continue
+        break
     return block, index
 
 
@@ -267,9 +302,10 @@ def _is_markdown_structural_line(line: str) -> bool:
 
 
 def _is_structural_at(lines: list[str], index: int) -> bool:
-    """含需要向前看一行才能识别的表格与 Setext 标题。"""
+    """含需要向前看一行才能识别的表格、Setext 标题与缩进代码块。"""
     return (
-        _is_table_start(lines, index)
+        _is_indented_code_start(lines, index)
+        or _is_table_start(lines, index)
         or _is_setext_heading_at(lines, index)
         or _is_markdown_structural_line(lines[index])
     )
@@ -324,6 +360,9 @@ def _consume_markdown_block(lines: list[str], start: int) -> int:
     stripped = lines[start].strip()
     if stripped.startswith("```") or stripped.startswith("~~~"):
         _, end = _consume_code_fence(lines, start)
+        return end
+    if _is_indented_code_start(lines, start):
+        _, end = _consume_indented_code(lines, start)
         return end
     if _is_setext_heading_at(lines, start):
         return start + 2
@@ -412,21 +451,39 @@ def _quoted_fence(line: str) -> tuple[str, int, str] | None:
 
 
 def _quote_open_fence(block: list[str]) -> tuple[str, int] | None:
-    """引用块里仍未闭合围栏的字符与长度；没有则返回 None。"""
+    """引用块里仍未闭合围栏的字符与长度；没有则返回 None。
+
+    与 ``_consume_code_fence`` 使用同一套嵌套容器语义：markdown/md
+    容器内的同字符围栏按层入栈，内层闭合逐层弹出，不能清空外层状态。
+    """
     fence: tuple[str, int] | None = None
+    fence_nested = False
+    stack: list[int] = []
     for line in block:
+        payload = _split_quote_prefix(line)[1]
         if fence is None:
             opened = _quoted_fence(line)
             if opened is not None:
                 fence = opened[0], opened[1]
+                fence_nested = _fence_is_nested_container(opened[2])
+                stack = [opened[1]]
             continue
-        close = _FENCE_CLOSE_RE.match(_split_quote_prefix(line)[1])
+        close = _FENCE_CLOSE_RE.match(payload)
         if (
             close is not None
             and close.group(1)[0] == fence[0]
-            and len(close.group(1)) >= fence[1]
+            and len(close.group(1)) >= stack[-1]
         ):
-            fence = None
+            stack.pop()
+            if not stack:
+                fence = None
+                fence_nested = False
+            continue
+        if fence_nested:
+            stripped = payload.lstrip()
+            open_match = _FENCE_RE.match(stripped)
+            if open_match is not None and open_match.group(1)[0] == fence[0]:
+                stack.append(len(open_match.group(1)))
     return fence
 
 
@@ -454,8 +511,20 @@ def _normalize_fence_boundaries(lines: list[str]) -> list[str]:
                     and match.group(1)[0] == fence_char
                     and len(match.group(1)) >= fence_len
                 ):
-                    result.append(line[: match.end(1)])
                     trailing = match.group(2)
+                    if (
+                        fence_nested
+                        and trailing.strip()
+                        and _looks_like_language_id(trailing)
+                    ):
+                        fence_depth += 1
+                        result.append(line)
+                        continue
+                    if fence_nested and fence_depth > 1:
+                        fence_depth -= 1
+                        result.append(line)
+                        continue
+                    result.append(line[: match.end(1)])
                     if trailing.strip():
                         result.append(trailing)
                     in_fence = False
