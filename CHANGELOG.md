@@ -4,6 +4,20 @@ AstrBot 智能分段插件（增强版）的版本变更记录。
 
 格式遵循 [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/)，版本号遵循 [Semantic Versioning](https://semver.org/spec/v2.0.0.html)。
 
+## [1.7.0] - 2026-12-12
+
+打断只留已发送内容，切点丢失按会话找回。
+
+### Added
+
+- 打断模式下新增 `discard_unsent_on_interrupt`（默认开启）：打断时只把已发送的分段写入会话历史。
+- 发送引擎为 llm 且宿主没有把预处理分段带到发送阶段时，按会话取回最近一份（60 秒内有效），沿用分段模型给出的切点。
+
+### Changed
+
+- **Breaking:** API：`main` 与 `segmentation` 顶层不再导出内部名字，外部导入改用 `segmentation.<模块>`。
+- 首段超过 5 秒未确认发出时，日志告警并写出挂起的补发条数。
+
 ## [1.6.0] - 2026-12-03
 
 新增打断策略，最大发送延迟改为绝对上限。
@@ -540,3 +554,4 @@ AstrBot 智能分段插件（增强版）的版本变更记录。
 [1.5.8]: https://github.com/EVOL233awa/astrbot_plugin_smart_segmentation_enhanced/releases/tag/v1.5.8
 [1.5.9]: https://github.com/EVOL233awa/astrbot_plugin_smart_segmentation_enhanced/releases/tag/v1.5.9
 [1.6.0]: https://github.com/EVOL233awa/astrbot_plugin_smart_segmentation_enhanced/releases/tag/v1.6.0
+[1.7.0]: https://github.com/EVOL233awa/astrbot_plugin_smart_segmentation_enhanced/releases/tag/v1.7.0
