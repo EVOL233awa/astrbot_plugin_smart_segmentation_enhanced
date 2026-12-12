@@ -55,7 +55,7 @@ from astrbot_plugin_smart_segmentation_enhanced.segmentation.boundary import (  
 )
 from astrbot_plugin_smart_segmentation_enhanced.segmentation.packing import (  # noqa: E402
     attach_symbol_only_pieces,
-    force_split_outside_inline_atoms,
+    apply_force_split_to_segments,
 )
 
 
@@ -541,7 +541,7 @@ class TestInlineAtomsAcrossEngines(unittest.TestCase):
 
     def test_shared_helper_keeps_inline_code(self):
         self.assertEqual(
-            force_split_outside_inline_atoms([self.TEXT], ["|"]),
+            apply_force_split_to_segments([self.TEXT], ["|"]),
             [self.TEXT],
         )
 

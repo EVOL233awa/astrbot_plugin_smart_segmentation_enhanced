@@ -29,8 +29,12 @@ from astrbot_plugin_smart_segmentation_enhanced.segmentation import (  # noqa: E
     local_fallback_split,
     strip_thinking_content,
 )
+from astrbot_plugin_smart_segmentation_enhanced.segmentation.boundary import (
+    _ends_with_paragraph_break as boundary_ends_with_paragraph_break,
+)
 from astrbot_plugin_smart_segmentation_enhanced.segmentation.packing import (  # noqa: E402
     _ends_with_paragraph_break,
+    _hard_split_overlong,
     merge_short_tail_segment,
 )
 
@@ -207,6 +211,12 @@ class TestCrlfParagraphBreak(unittest.TestCase):
     def test_crlf_paragraph_break_detected(self):
         self.assertTrue(_ends_with_paragraph_break("第一段。\r\n\r\n"))
 
+    def test_boundary_copy_detects_crlf_paragraph_break(self):
+        """boundary 自己那份判定同样要认 CRLF 空行（packing 从这里导入）。"""
+        self.assertTrue(boundary_ends_with_paragraph_break("第一段。\r\n\r\n"))
+        self.assertTrue(boundary_ends_with_paragraph_break("第一段。\n\r\n"))
+        self.assertFalse(boundary_ends_with_paragraph_break("第一段。\r\n"))
+
     def test_short_tail_not_merged_across_crlf_paragraph(self):
         self.assertEqual(
             merge_short_tail_segment(["第一段。\r\n\r\n", "好。"], 0, 2),
@@ -249,6 +259,11 @@ class TestInlineAtomHardSplit(unittest.TestCase):
     def test_long_markdown_link_kept_whole(self):
         link = "[文档](https://example.com/" + "b" * 50 + ")"
         self.assertEqual(local_fallback_split(link, 0, 40), [link])
+
+    def test_empty_segment_yields_no_parts(self):
+        """空段不产生 [''] 这样的空分段（上限为 0 时仍原样返回）。"""
+        self.assertEqual(_hard_split_overlong("", 40), [])
+        self.assertEqual(_hard_split_overlong("", 0), [""])
 
 
 if __name__ == "__main__":

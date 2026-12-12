@@ -1,22 +1,21 @@
-"""预处理分段缓存：存储、自愈拼合与事件直取。
+"""预处理分段：事件直取、会话单槽兜底与本地兜底。
 
-从 main.py 拆出（行为等价）。实例状态 ``_prepared_segments`` 由
-main.SmartSegmentationPlugin.__init__ 初始化，本模块仅作类型声明。
+分段结果由 ``on_llm_response`` 绑定到当前事件，本模块在装饰阶段取回；
+事件未携带预处理结果时先按会话取最近一份（宿主换事件实例或清空 extra
+时救回 LLM 切点），仍然对不上才降级为本地切分。
 """
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
 from typing import Any
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
 
-from . import _PREPARED_EXTRA_KEY, _PREPARED_SEGMENT_TTL_SECONDS
+from . import _PREPARED_EXTRA_KEY, _PREPARED_SLOT_TTL_SECONDS
 from .settings import SegmentationSettings
 from ..segmentation import (
     align_prepared_in_outbound,
-    hash_normalized_text,
     is_action_only_text,
     local_fallback_split,
     normalize_content_key,
@@ -24,14 +23,6 @@ from ..segmentation import (
     reconstruct_segments_from_model_output,
     stabilize_segment_lengths,
 )
-
-
-@dataclass(slots=True)
-class PreparedSegments:
-    segments: list[str]
-    raw_norm_text: str  # 缓存此分段对应的原始文本规范化表示，用作自愈拼合时的唯一基准
-    expires_at: float
-    match_key: str = ""
 
 
 def _rebuild_prepared_segments(
@@ -85,41 +76,65 @@ def _merge_non_alnum_edges(
 
 
 class PreparedStoreMixin:
-    """预处理分段缓存池：由 main.SmartSegmentationPlugin 组合使用。"""
+    """预处理分段的取回与兜底：由 main.SmartSegmentationPlugin 组合使用。"""
 
-    # 以下实例属性由 main.__init__ 统一初始化，此处仅作类型声明。
-    _prepared_segments: dict[tuple[str, str], PreparedSegments]
+    # 每个会话最近一份预分段：(写入时刻, {"text":..., "segments":[...]})。
+    # 只在事件 extra 缺失时使用，由 main.__init__ 初始化、terminate 清空。
+    _last_prepared: dict[str, tuple[float, dict[str, Any]]]
+
+    def _prune_expired_prepared_slots(self) -> None:
+        """清扫过期的会话单槽；reaper 周期调用，避免无新写入时残留。"""
+        if not self._last_prepared:
+            return
+        now = time.monotonic()
+        expired = [
+            session
+            for session, (stamp, _) in self._last_prepared.items()
+            if now - stamp > _PREPARED_SLOT_TTL_SECONDS
+        ]
+        for session in expired:
+            del self._last_prepared[session]
 
     def _store_prepared_segments(
         self,
-        session: str,
-        response_text: str,
+        event: AstrMessageEvent,
+        text: str,
         segments: list[str],
     ) -> None:
-        """将预处理的分段结果及原始文本的特征摘要写入高速缓存。"""
-        self._prune_expired_prepared_segments()
-        text_hash = hash_normalized_text(response_text)
-        normalized_session = str(session or "").strip()
-        if not normalized_session or not text_hash:
-            return
+        """把预分段同时写进事件 extra 与会话单槽。
 
-        # 缓存分段结果的同时，缓存其原始文本的规范化特征，作为未来恢复拼接拼合的基准
-        self._prepared_segments[(normalized_session, text_hash)] = PreparedSegments(
-            segments=list(segments),
-            raw_norm_text=normalize_response_text_for_key(response_text),
-            expires_at=time.monotonic() + _PREPARED_SEGMENT_TTL_SECONDS,
-            match_key=normalize_content_key(response_text),
-        )
+        单槽只作为事件 extra 丢失时的第二数据源；装饰阶段取回时仍要过一遍
+        对齐校验，对不上就退回本地切分，所以陈旧内容不会进入发送链路。
+        """
+        payload = {"text": text, "segments": list(segments)}
+        event.set_extra(_PREPARED_EXTRA_KEY, payload)
+        self._prune_expired_prepared_slots()
+        self._last_prepared[event.unified_msg_origin] = (time.monotonic(), payload)
 
-    def _take_prepared_segments_from_event(
+    def _prepared_payload(self, event: AstrMessageEvent) -> dict[str, Any] | None:
+        """取预分段原始载荷：事件 extra 优先，缺失时用会话单槽。"""
+        extra = event.get_extra(_PREPARED_EXTRA_KEY, None)
+        if isinstance(extra, dict):
+            return extra
+        entry = self._last_prepared.get(event.unified_msg_origin)
+        if entry is None:
+            return None
+        stamp, payload = entry
+        if time.monotonic() - stamp > _PREPARED_SLOT_TTL_SECONDS:
+            del self._last_prepared[event.unified_msg_origin]
+            return None
+        logger.info("事件未携带预处理结果，已按会话取回最近一份预分段")
+        return payload
+
+    def _take_prepared_segments(
         self,
         event: AstrMessageEvent,
         outbound_text: str,
         *,
         settings: SegmentationSettings,
     ) -> list[str] | None:
-        """Use segments bound to the current event before falling back to hashing."""
-        extra = event.get_extra(_PREPARED_EXTRA_KEY, None)
+        """取回预分段；与 outbound 对不上时返回 None，由调用方本地重切。"""
+        extra = self._prepared_payload(event)
         if not isinstance(extra, dict):
             return None
 
@@ -129,6 +144,14 @@ class PreparedStoreMixin:
             return None
         if not prepared_segments:
             return []
+
+        if normalize_content_key("".join(prepared_segments)) != normalize_content_key(
+            prepared_text
+        ):
+            # 载荷里的分段与预处理文本对不上（模型切点丢字等异常载荷）：
+            # 复用这份切点会让用户少收到内容，整条降级本地切分。
+            logger.warning("预分段与预处理文本内容不一致，本条改走本地切分")
+            return None
 
         if outbound_text == prepared_text:
             return list(prepared_segments)
@@ -262,201 +285,28 @@ class PreparedStoreMixin:
         )
         return segments + tail_segments
 
-    def _pop_prepared_segments(
+    def _local_fallback_segments(
         self,
-        session: str,
         outbound_text: str,
-        *,
-        min_length: int = 15,
-        max_segments: int = 0,
-        max_chars_per_segment: int = 0,
-        ellipsis_pause_min_chars: int = 4,
-        force_split_symbols: list[str] | None = None,
-        no_split_around: list[str] | None = None,
-        merge_short_tail: bool = False,
-        short_tail_threshold: int = 2,
-        remove_thinking: bool = True,
+        settings: SegmentationSettings,
     ) -> list[str] | None:
-        """从预存库中获取分段结果（精确匹配 -> 顺序贪婪组合自愈 -> 本地高精分段兜底）。"""
-        self._prune_expired_prepared_segments()
-        normalized_session = str(session or "").strip()
-        norm_outbound = normalize_response_text_for_key(outbound_text)
-        if not normalized_session or not norm_outbound:
+        """事件未携带预处理结果时的兜底：本地纯逻辑切分。
+
+        分段模型超时、异常或平台不支持补发时 ``on_llm_response`` 不写事件
+        extra；此处按当前配置本地重切，只有切出多条才值得改写 chain。
+        """
+        if len(outbound_text) < settings.min_length:
             return None
-        # 短于 min_length 的 outbound 不应借用缓存里的旧分段：内容签名忽略
-        # 标点，短文本极易与历史长文本的片段撞签名，复用后会把一条短回复
-        # 拆成多条。
-        if len(outbound_text) < min_length:
+        if is_action_only_text(outbound_text):
             return None
-
-        # 1. 精确哈希匹配
-        text_hash = hash_normalized_text(outbound_text)
-        entry = self._prepared_segments.pop((normalized_session, text_hash), None)
-        if entry is not None:
-            return list(entry.segments)
-
-        # 2. 顺序自愈：先用内容签名精确匹配，再按内容签名前缀贪婪拼接。
-        # 内容签名忽略空白、大小写与标点，可覆盖 Markdown 清洗和 Tool Loop 合并带来的文本差异。
-        session_entries = {
-            key: val
-            for key, val in self._prepared_segments.items()
-            if key[0] == normalized_session
-        }
-        if session_entries:
-            outbound_match_key = normalize_content_key(outbound_text)
-            outbound_norm_text = normalize_response_text_for_key(outbound_text)
-            for key, entry in session_entries.items():
-                if entry.match_key and entry.match_key == outbound_match_key:
-                    if outbound_norm_text != entry.raw_norm_text:
-                        # 签名相同但正文内部有差异（emoji/标点被插入或
-                        # 改写）：按预分段边界重建 outbound，保留新字符。
-                        rebuilt = _rebuild_prepared_segments(
-                            entry.segments,
-                            outbound_text,
-                        )
-                        if rebuilt is not None:
-                            self._prepared_segments.pop(key, None)
-                            return rebuilt
-                        continue
-                    self._prepared_segments.pop(key, None)
-                    return list(entry.segments)
-
-            remaining = outbound_match_key
-            assembled_segs = []
-            matched_keys = []
-            while remaining:
-                best_match_len = 0
-                best_match_segs = None
-                best_match_key = None
-                for key, val in session_entries.items():
-                    piece = val.match_key
-                    if (
-                        piece == outbound_match_key
-                        and outbound_norm_text != val.raw_norm_text
-                    ):
-                        # 整段签名相同但正文内部有差异，不能靠贪婪拼合复用。
-                        continue
-                    if piece and remaining.startswith(piece):
-                        piece_length = len(piece)
-                        if piece_length > best_match_len:
-                            best_match_len = piece_length
-                            best_match_segs = val.segments
-                            best_match_key = key
-                if best_match_segs is not None and best_match_key:
-                    assembled_segs.extend(best_match_segs)
-                    remaining = remaining[best_match_len:]
-                    matched_keys.append(best_match_key)
-                    # 同一缓存条目只能消费一次，避免重复文本把同一条目
-                    # 反复拼进结果。
-                    session_entries.pop(best_match_key, None)
-                else:
-                    break
-
-            if not remaining and assembled_segs:
-                for m_key in matched_keys:
-                    self._prepared_segments.pop(m_key, None)
-                return assembled_segs
-
-            # 2.5 contains 对齐：prepared 文本出现在 outbound 中间
-            # （Tool Loop 头部插入等场景，前缀拼合无法命中）。
-            best_aligned_key: str | None = None
-            best_aligned_entry: Any = None
-            best_aligned_parts: tuple[str, str, str] | None = None
-            for key, val in session_entries.items():
-                if not val.match_key or len(val.match_key) < 8:
-                    continue
-                aligned = align_prepared_in_outbound(
-                    outbound_text, val.raw_norm_text
-                )
-                if aligned is None:
-                    continue
-                if (
-                    best_aligned_parts is None
-                    or len(val.match_key) > len(
-                        session_entries[best_aligned_key].match_key or ""
-                    )
-                ):
-                    best_aligned_key = key
-                    best_aligned_entry = val
-                    best_aligned_parts = aligned
-            if (
-                best_aligned_key
-                and best_aligned_entry is not None
-                and best_aligned_parts is not None
-            ):
-                self._prepared_segments.pop(best_aligned_key, None)
-                head, middle, tail = best_aligned_parts
-                if normalize_response_text_for_key(
-                    middle
-                ) != best_aligned_entry.raw_norm_text:
-                    # 缓存段内部出现新增字符时不能整段替换，按预分段边界
-                    # 在 outbound 原文上重建，保留新增的 emoji/标点。
-                    return _rebuild_prepared_segments(
-                        best_aligned_entry.segments,
-                        outbound_text,
-                    )
-                pooled_settings = SegmentationSettings(
-                    max_segments=max_segments,
-                    max_chars_per_segment=max_chars_per_segment,
-                    ellipsis_pause_min_chars=ellipsis_pause_min_chars,
-                    force_split_symbols=list(force_split_symbols or []),
-                    no_split_around=list(no_split_around or []),
-                    merge_short_tail=merge_short_tail,
-                    short_tail_threshold=short_tail_threshold,
-                    strip_thinking_tags=remove_thinking,
-                )
-                segments = list(best_aligned_entry.segments)
-                segments = self._prepend_aligned_parts(
-                    segments,
-                    head,
-                    pooled_settings,
-                )
-                segments = self._append_aligned_parts(
-                    segments,
-                    tail,
-                    pooled_settings,
-                )
-                # 同 _pop 前缀/对齐分支：补切预算「至少保留 1 段」可能
-                # 让总段数超出 max_segments，强制合并兜底保证段数达标。
-                if max_segments > 0 and len(segments) > max_segments:
-                    segments = stabilize_segment_lengths(
-                        segments,
-                        max_segments=max_segments,
-                        max_chars_per_segment=max_chars_per_segment,
-                        pause_min_chars=ellipsis_pause_min_chars,
-                        remove_thinking=remove_thinking,
-                    )
-                return segments
-
-        # 3. 终极自愈兜底：本地纯逻辑高精切分
-        if len(outbound_text) >= min_length and not is_action_only_text(outbound_text):
-            # 直接复用 segmentation.py 中封装的高精度切分函数
-            local_segs = local_fallback_split(
-                outbound_text,
-                max_segments,
-                max_chars_per_segment,
-                pause_min_chars=ellipsis_pause_min_chars,
-                force_split_symbols=list(force_split_symbols or []),
-                no_split_around=list(no_split_around or []),
-                merge_short_tail=merge_short_tail,
-                short_tail_threshold=short_tail_threshold,
-                remove_thinking=remove_thinking,
-            )
-            if local_segs and len(local_segs) > 1:
-                logger.info("智能分段精准哈希/拼合未中，已自动降级启动本地高精切分兜底")
-                return local_segs
-
+        segments = local_fallback_split(
+            outbound_text,
+            settings.max_segments,
+            settings.max_chars_per_segment,
+            pause_min_chars=settings.ellipsis_pause_min_chars,
+            **self._split_option_kwargs(settings),
+        )
+        if segments and len(segments) > 1:
+            logger.info("智能分段预处理结果未命中，已降级本地切分")
+            return segments
         return None
-
-    def _prune_expired_prepared_segments(self) -> None:
-        """清理缓存池中生命周期已结束的预存分段条目，防止内存溢出。"""
-        if not self._prepared_segments:
-            return
-        now = time.monotonic()
-        expired_keys = [
-            key
-            for key, entry in self._prepared_segments.items()
-            if entry.expires_at <= now
-        ]
-        for key in expired_keys:
-            self._prepared_segments.pop(key, None)

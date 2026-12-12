@@ -1,10 +1,10 @@
-"""插件运行时子包：设置解析、分段缓存、补发引擎与切分编排。
+"""插件运行时子包：设置解析、预处理分段、补发引擎与切分编排。
 
 原 main.py 单一巨型类按职责拆分为四个 Mixin 模块，组合关系与实例状态
 的初始化仍集中在 main.SmartSegmentationPlugin：
 
 - ``settings``：配置读取、清洗与 segmenter 迁移；
-- ``prepared_store``：预处理分段缓存、对齐自愈与事件直取；
+- ``prepared_store``：预处理分段的事件直取、对齐自愈与本地兜底；
 - ``follow_up``：补发引擎、会话串行锁、后台任务追踪与打断历史回写；
 - ``orchestrator``：LLM 切分编排、锚点路径与 provider 解析。
 
@@ -16,7 +16,6 @@
 """
 from __future__ import annotations
 
-_PREPARED_SEGMENT_TTL_SECONDS = 60.0
 _PENDING_FOLLOW_UP_TTL_SECONDS = 60.0
 _PENDING_REAPER_INTERVAL_SECONDS = 5.0
 # 会话串行锁最长等待与单条补发发送超时：任一环挂死都不能让该会话永久排队。
@@ -27,5 +26,7 @@ _FOLLOW_UP_SEND_TIMEOUT_SECONDS = 60.0
 _PENDING_LOCK_STALE_SECONDS = 5.0
 _PENDING_EXTRA_KEY = "smart_segmentation_pending_id"
 _PREPARED_EXTRA_KEY = "smart_segmentation_prepared_segments"
+# 事件 extra 丢失时按会话兜底取回的最近一份预分段，超过这个时长即作废。
+_PREPARED_SLOT_TTL_SECONDS = 60.0
 # 本事件对应的入站序号：用于判断回复登记补发时是否已有更新的消息到达。
 _INBOUND_SEQ_EXTRA_KEY = "smart_segmentation_inbound_seq"

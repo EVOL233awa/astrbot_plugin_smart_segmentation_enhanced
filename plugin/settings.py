@@ -60,6 +60,9 @@ class SegmentationSettings:
     # 同会话新消息到来时：serial 等旧回复补发完再发新回复；
     # interrupt 取消旧补发并丢弃未发送分段。
     follow_up_mode: str = "serial"
+    # 仅 interrupt 模式：打断时是否把未发送内容从会话历史里裁掉。
+    # 关闭只影响历史，剩余分段的发送行为不变（仍然立即停止）。
+    discard_unsent_on_interrupt: bool = True
     # 仅 serial 模式：同会话新消息到来时，旧回复剩余分段按该间隔尽快发完。
     fast_forward_enabled: bool = True
     fast_forward_delay: float = 0.25
@@ -251,6 +254,10 @@ class SettingsMixin:
                 self._as_int(self._get_config_value("short_tail_threshold", 2), 2),
             ),
             follow_up_mode=follow_up_mode,
+            discard_unsent_on_interrupt=self._as_bool(
+                self._get_config_value("discard_unsent_on_interrupt", True),
+                True,
+            ),
             fast_forward_enabled=self._as_bool(
                 self._get_config_value("fast_forward_enabled", True),
                 True,

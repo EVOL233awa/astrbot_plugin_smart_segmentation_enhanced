@@ -41,8 +41,6 @@ def generate_anchors(count: int, original_text: str) -> list[str]:
         candidate = f"{_ANCHOR_PREFIX}{index:04X}"
         if candidate.casefold() in lower_original:
             continue
-        if candidate in anchors:
-            continue
         anchors.append(candidate)
         if len(anchors) == count:
             return anchors
@@ -90,12 +88,6 @@ def _locate_run(text: str, content: str, cursor: int) -> tuple[int, int] | None:
         search = position + 1
 
 
-def _advance_text_run(text: str, content: str, cursor: int) -> int:
-    """返回普通文本区间 content 在 text 中从 cursor 起的结束位置。"""
-    located = _locate_run(text, content, cursor)
-    return located[1] if located is not None else -1
-
-
 def build_anchor_masking(text: str) -> AnchorMasking | None:
     """把原文中的受保护块原位替换为唯一锚点；没有块时返回 None。
 
@@ -120,12 +112,12 @@ def build_anchor_masking(text: str) -> AnchorMasking | None:
     # 行内代码里提到的 `# 标题`），把锚点插错位置并漏掉真正的保护块。
     for kind, content in runs:
         if kind == "text":
-            text_end = _advance_text_run(masked, content, cursor)
-            if text_end == -1:
+            located = _locate_run(masked, content, cursor)
+            if located is None:
                 # 文本区间来自同一文本的切分，理论上必然命中；防御性
                 # 返回 None 让调用方降级本地，绝不产出错误掩码。
                 return None
-            cursor = text_end
+            cursor = located[1]
             continue
         anchor = anchors[block_index]
         block_index += 1

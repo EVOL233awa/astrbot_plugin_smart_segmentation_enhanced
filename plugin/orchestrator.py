@@ -29,7 +29,7 @@ from ..segmentation import (
     split_segments_at_bracket_boundaries,
     stabilize_segment_lengths,
 )
-from ..segmentation.packing import attach_symbol_only_pieces, force_split_outside_inline_atoms
+from ..segmentation.packing import apply_force_split_to_segments, attach_symbol_only_pieces
 
 
 def _mask_force_symbols(
@@ -166,7 +166,7 @@ class OrchestrationMixin:
         ):
             # 掩码阶段把 | 换成了占位符，解析器内的强制再切分看不到它；
             # 还原后补做一次，次序与本地路径一致（切分 → 符号段挂回 → 长度约束）。
-            restored = force_split_outside_inline_atoms(restored, ["|"])
+            restored = apply_force_split_to_segments(restored, ["|"])
             restored = attach_symbol_only_pieces(restored, ["|"])
             restored = stabilize_segment_lengths(
                 restored,
@@ -285,7 +285,7 @@ class OrchestrationMixin:
             settings.no_split_around,
             settings.max_chars_per_segment,
         )
-        final = force_split_outside_inline_atoms(final, settings.force_split_symbols)
+        final = apply_force_split_to_segments(final, settings.force_split_symbols)
         # 与普通/local 路径一致：强制切出的纯符号片段挂回相邻段，避免裸 | 气泡。
         final = attach_symbol_only_pieces(
             final,

@@ -15,7 +15,7 @@ from .boundary import _PAUSE_BREAK_MIN_CHARS, _split_plain_text
 from .packing import (
     apply_no_split_boundaries,
     attach_symbol_only_pieces,
-    force_split_outside_inline_atoms,
+    apply_force_split_to_segments,
     _force_merge_to_max_segments,
     _hard_split_overlong,
     _has_overlong_ordinary_segment,
@@ -263,7 +263,7 @@ def local_fallback_split(
     # §5.4 先于 §5.5：软约束边界过滤在强制再切分之前执行，保证强制切点
     # 不会被边界过滤合回；与 LLM 路径（model_output.py 重建后处理）次序一致。
     packed = apply_no_split_boundaries(packed, no_split_around, max_chars)
-    packed = force_split_outside_inline_atoms(packed, force_split_symbols)
+    packed = apply_force_split_to_segments(packed, force_split_symbols)
     packed = attach_symbol_only_pieces(packed, force_split_symbols)
     if max_segments > 0:
         packed = _merge_to_global_max(packed, max_segments, max_chars)

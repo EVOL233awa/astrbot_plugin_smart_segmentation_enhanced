@@ -24,6 +24,7 @@ from tests.conftest import (  # noqa: F401
 )
 
 from astrbot_plugin_smart_segmentation_enhanced.main import (  # noqa: E402
+    _PREPARED_EXTRA_KEY,
     SmartSegmentationPlugin,
 )
 from astrbot_plugin_smart_segmentation_enhanced.segmentation import (  # noqa: E402
@@ -225,41 +226,22 @@ class TestToolLoopPipeline(unittest.IsolatedAsyncioTestCase):
             normalize_content_key(FINAL_TURN_TEXT),
         )
 
-    async def test_pool_contains_alignment_without_event_extra(self):
-        plugin = SmartSegmentationPlugin(FakeContext(), dict(USER_CONFIG))
-        prepared = local_fallback_split(FINAL_TURN_TEXT, 12, 180)
-        plugin._store_prepared_segments("s", FINAL_TURN_TEXT, prepared)
-        # 模拟事件级 extra 失效：直接走池化检索
-        segments = plugin._pop_prepared_segments(
-            "s",
-            OUTBOUND_TEXT,
-            min_length=12,
-            max_segments=12,
-            max_chars_per_segment=180,
-        )
-        self.assertIsNotNone(segments)
-        self.assertEqual(
-            normalize_content_key("".join(segments)),
-            normalize_content_key(OUTBOUND_TEXT),
-        )
-        self.assertLessEqual(len(segments), 12)
-        # 预处理边界保留：完整句存在
-        self.assertTrue(any("（先扫码）" in seg for seg in segments))
-        await plugin.terminate()
-
     async def test_aligned_branch_uses_configured_ellipsis_threshold(self):
         """P3 回归：contains 对齐补切沿用配置的省略号阈值。"""
-        plugin = SmartSegmentationPlugin(FakeContext(), dict(USER_CONFIG))
+        config = dict(USER_CONFIG)
+        config["ellipsis_pause_min_chars"] = 3
+        plugin = SmartSegmentationPlugin(FakeContext(), config)
         prepared = "（动作）好的。"
-        plugin._store_prepared_segments("s", prepared, [prepared])
         outbound = "啊……等一下！\n\n" + prepared + "\n\n结束。"
-        segments = plugin._pop_prepared_segments(
-            "s",
+        event = FakeEvent("s", FakeResult(outbound))
+        event.set_extra(
+            _PREPARED_EXTRA_KEY,
+            {"text": prepared, "segments": [prepared]},
+        )
+        segments = plugin._take_prepared_segments(
+            event,
             outbound,
-            min_length=12,
-            max_segments=12,
-            max_chars_per_segment=180,
-            ellipsis_pause_min_chars=3,
+            settings=plugin._get_settings(),
         )
         self.assertIsNotNone(segments)
         # 阈值 3 时「啊……」独立成段；旧代码固定用默认值 4 会粘成一条
@@ -387,14 +369,8 @@ class TestLlmFailureFallback(unittest.IsolatedAsyncioTestCase):
         )
         event = FakeEvent("s", FakeResult(text))
         await plugin.on_llm_response(event, FakeLLMResponse(text))
-        self.assertEqual(plugin._prepared_segments, {})
-        segments = plugin._pop_prepared_segments(
-            "s",
-            text,
-            min_length=5,
-            max_segments=12,
-            max_chars_per_segment=180,
-        )
+        self.assertNotIn(_PREPARED_EXTRA_KEY, event.extra)
+        segments = plugin._local_fallback_segments(text, plugin._get_settings())
         self.assertIsNotNone(segments)
         self.assertGreaterEqual(len(segments), 2)
         await plugin.terminate()

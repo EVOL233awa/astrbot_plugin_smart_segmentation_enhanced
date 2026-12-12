@@ -241,6 +241,78 @@ class TestInterruptFlow(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(pending.fast_forward)
 
 
+class TestDiscardUnsentOnInterrupt(unittest.IsolatedAsyncioTestCase):
+    """打断时是否把未发送内容从历史里裁掉；发送行为不受该开关影响。"""
+
+    def test_defaults_match_schema(self):
+        from pathlib import Path
+
+        from astrbot_plugin_smart_segmentation_enhanced.plugin.settings import (
+            SegmentationSettings,
+        )
+
+        schema_path = Path(__file__).resolve().parent.parent / "_conf_schema.json"
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        entry = schema["discard_unsent_on_interrupt"]
+        self.assertEqual(entry["default"], SegmentationSettings().discard_unsent_on_interrupt)
+        self.assertEqual(entry["condition"], {"follow_up_mode": "interrupt"})
+
+    def test_reads_config_value(self):
+        default = SmartSegmentationPlugin(
+            FakeContext(), {"enabled": True}
+        )._get_settings()
+        self.assertTrue(default.discard_unsent_on_interrupt)
+        off = SmartSegmentationPlugin(
+            FakeContext(),
+            {"enabled": True, "discard_unsent_on_interrupt": False},
+        )._get_settings()
+        self.assertFalse(off.discard_unsent_on_interrupt)
+
+    async def test_disabled_keeps_full_history_but_still_cancels(self):
+        text = (
+            "第一段内容足够长，不能因为目标长度被合并成一条消息。"
+            "第二段内容也足够长，用来验证补发流程。"
+            "第三段继续补充内容，确保本地切分产生多条消息。"
+        )
+        context = ConversationContext(
+            [
+                {"role": "user", "content": [{"type": "text", "text": "问题"}]},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": text}],
+                },
+            ]
+        )
+        plugin = SmartSegmentationPlugin(
+            context,
+            {
+                "enabled": True,
+                "follow_up_mode": "interrupt",
+                "discard_unsent_on_interrupt": False,
+                "delay_base": 5.0,
+                "delay_per_char": 0.0,
+                "delay_max": 5.0,
+            },
+        )
+        event = FakeEvent("s", FakeResult(text))
+
+        await plugin.on_llm_response(event, FakeLLMResponse(text))
+        await plugin.on_decorating_result(event)
+        await plugin.after_message_sent(event)
+        await asyncio.sleep(0)
+
+        await plugin.on_waiting_llm_request(FakeEvent("s", FakeResult("新消息")))
+
+        # 发送行为不变：旧补发照样被取消
+        self.assertEqual(plugin._pending_follow_ups, {})
+        self.assertEqual(plugin._running_follow_ups, {})
+        self.assertEqual(plugin._follow_up_tasks, {})
+        # 只差历史：未发送内容仍留在上下文里
+        history = json.loads(context.conversation_manager.conversation.history)
+        self.assertEqual(history[1]["content"][0]["text"], text)
+        self.assertEqual(context.conversation_manager.updates, [])
+
+
 class TestRunningTable(unittest.IsolatedAsyncioTestCase):
     async def test_running_table_keyed_by_pending_id(self):
         plugin = SmartSegmentationPlugin(FakeContext(), {"enabled": True})

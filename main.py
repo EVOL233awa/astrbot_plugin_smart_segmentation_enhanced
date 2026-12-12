@@ -2,8 +2,9 @@
 
 运行时按职责拆分为 ``plugin/`` 包（settings / prepared_store /
 follow_up / orchestrator，以 Mixin 组合进插件类），纯切分逻辑位于
-``segmentation/`` 包；本文件保留 Star 插件入口、hook 编排，并作为
-公开 API 门面再导出既有名字，外部与测试的导入路径保持不变。
+``segmentation/`` 包；本文件保留 Star 插件入口、hook 编排，并再导出
+``segmentation`` 中本文件与测试仍直接使用的名字。其余切分工具从
+``segmentation.<模块>`` 直接导入，不再经由本门面。
 """
 from __future__ import annotations
 import asyncio
@@ -22,74 +23,38 @@ from .plugin import (
     _PENDING_FOLLOW_UP_TTL_SECONDS,
     _PENDING_REAPER_INTERVAL_SECONDS,
     _PREPARED_EXTRA_KEY,
-    _PREPARED_SEGMENT_TTL_SECONDS,
     _SESSION_LOCK_TIMEOUT_SECONDS,
 )
 from .plugin.follow_up import FollowUpMixin, PendingFollowUp
 from .plugin.orchestrator import OrchestrationMixin
-from .plugin.prepared_store import PreparedSegments, PreparedStoreMixin
+from .plugin.prepared_store import PreparedStoreMixin
 from .plugin.settings import SegmentationSettings, SettingsMixin
 
-# 门面再导出：切分逻辑的公开名字继续可从 main 导入（v1.4.1 起的兼容承诺）
+# main 自身用到的切分逻辑入口；完整公开 API 在 segmentation 包
 from .segmentation import (
-    build_anchor_masking,
-    build_segmentation_prompt,
-    calculate_send_delay,
-    hash_normalized_text,
     is_action_only_text,
-    parse_raw_model_segments,
-    parse_segments_from_model_output,
-    segment_from_anchored_output,
     strip_thinking_content,
     clean_markdown_by_mode,
-    normalize_response_text_for_key,
-    normalize_content_key,
-    align_prepared_in_outbound,
-    mask_pipe_in_text,
-    restore_pipe_in_segments,
-    # 非自然语言检测与本地逻辑切分工具
-    apply_force_split_to_segments,
-    apply_no_split_boundaries,
     is_non_natural_language,
     is_markdown_document,
-    has_protected_block,
     local_fallback_split,
-    merge_short_tail_segment,
     stabilize_segment_lengths,
 )
 
 __all__ = [
     "SmartSegmentationPlugin",
     "SegmentationSettings",
-    "PreparedSegments",
     "PendingFollowUp",
     "_PENDING_EXTRA_KEY",
     "_PENDING_FOLLOW_UP_TTL_SECONDS",
     "_PENDING_REAPER_INTERVAL_SECONDS",
     "_PREPARED_EXTRA_KEY",
-    "_PREPARED_SEGMENT_TTL_SECONDS",
-    "build_anchor_masking",
-    "build_segmentation_prompt",
-    "calculate_send_delay",
-    "hash_normalized_text",
     "is_action_only_text",
-    "parse_raw_model_segments",
-    "parse_segments_from_model_output",
-    "segment_from_anchored_output",
     "strip_thinking_content",
     "clean_markdown_by_mode",
-    "normalize_response_text_for_key",
-    "normalize_content_key",
-    "align_prepared_in_outbound",
-    "mask_pipe_in_text",
-    "restore_pipe_in_segments",
-    "apply_force_split_to_segments",
-    "apply_no_split_boundaries",
     "is_non_natural_language",
     "is_markdown_document",
-    "has_protected_block",
     "local_fallback_split",
-    "merge_short_tail_segment",
     "stabilize_segment_lengths",
 ]
 
@@ -121,7 +86,6 @@ class SmartSegmentationPlugin(
         """初始化智能分段插件并设置初始缓存状态。"""
         super().__init__(context)
         self.config = config if config is not None else {}
-        self._prepared_segments: dict[tuple[str, str], PreparedSegments] = {}
         self._pending_follow_ups: dict[str, PendingFollowUp] = {}
         # 已启动、正在逐条发送的补发任务：按 pending_id 保存，避免同会话
         # 新旧队列互相覆盖；任务句柄单独登记，interrupt 模式可精确取消。
@@ -135,6 +99,8 @@ class SmartSegmentationPlugin(
         # 若已有更新消息，旧尾巴立即转快速发送，避免新回复等旧队列。
         self._inbound_seq = 0
         self._session_latest_seq: dict[str, int] = {}
+        # 每个会话最近一份预分段：事件 extra 丢失时救回 LLM 切点。
+        self._last_prepared: dict[str, tuple[float, dict[str, Any]]] = {}
 
     @filter.on_llm_response()
     async def on_llm_response(
@@ -219,11 +185,7 @@ class SmartSegmentationPlugin(
         if not segments:
             return
 
-        self._store_prepared_segments(event.unified_msg_origin, text, segments)
-        event.set_extra(
-            _PREPARED_EXTRA_KEY,
-            {"text": text, "segments": list(segments)},
-        )
+        self._store_prepared_segments(event, text, segments)
         logger.info("智能分段预处理完成，共 %s 段", len(segments))
 
     @filter.on_waiting_llm_request()
@@ -298,21 +260,13 @@ class SmartSegmentationPlugin(
         self._ensure_lock_reaper()
         # 先算出分段再决定是否建锁：短回复和无需分段的回复不留下会话锁，
         # 避免 _session_locks/_session_latest_seq 随会话数无界增长。
-        segments = self._take_prepared_segments_from_event(
+        segments = self._take_prepared_segments(
             event,
             outbound_text,
             settings=settings,
         )
         if segments is None:
-            segments = self._pop_prepared_segments(
-                event.unified_msg_origin,
-                outbound_text,
-                min_length=settings.min_length,
-                max_segments=settings.max_segments,
-                max_chars_per_segment=settings.max_chars_per_segment,
-                ellipsis_pause_min_chars=settings.ellipsis_pause_min_chars,
-                **self._split_option_kwargs(settings),
-            )
+            segments = self._local_fallback_segments(outbound_text, settings)
         if not segments or len(segments) <= 1:
             self._forget_idle_session_state(session)
             return
@@ -412,7 +366,6 @@ class SmartSegmentationPlugin(
                 task.cancel()
         await self._drain_tasks()
         self._active_follow_up_tasks.clear()
-        self._prepared_segments.clear()
         for pending in list(self._pending_follow_ups.values()):
             self._release_pending_lock(pending)
         self._pending_follow_ups.clear()
@@ -420,6 +373,7 @@ class SmartSegmentationPlugin(
         self._follow_up_tasks.clear()
         self._session_locks.clear()
         self._session_latest_seq.clear()
+        self._last_prepared.clear()
 
     @staticmethod
     def _extract_response_plain_text(

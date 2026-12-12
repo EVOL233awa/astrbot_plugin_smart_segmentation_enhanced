@@ -11,6 +11,7 @@ from .core import _as_nonneg_int, is_action_only_text, is_ascii_alnum, is_non_na
 from .protection import has_protected_block, is_markdown_document
 from .boundary import (
     _ends_at_hard_sentence,
+    _ends_with_paragraph_break,
     _force_split_by_symbols,
     _mask_inline_atoms,
     _MIN_FRAGMENT_CHARS,
@@ -27,12 +28,8 @@ _MAX_CUT_ITERATIONS = 4096
 # 切点两侧都不短于目标长度的该比例时才算「均衡切点」。
 _CUT_BALANCED_RATIO = 0.5
 
-# 段落分隔只由空行承担；单换行仍视为同一段落内的软换行。
-_PARAGRAPH_TRAIL_CHARS = " \t\u3000"
-
 # 协议标记（[At:]/[Face:]/[CQ:]，允许连续多个）整段不可拆。
 _PROTOCOL_MARKER_RE = re.compile(r"(?:\[(?:At|Face|CQ):[^\[\]]*\]\s*)+")
-
 # _mask_inline_atoms 生成的占位符形如 \x00<前缀><编号>\x00。
 _ATOM_PLACEHOLDER_RE = re.compile(r"\x00([A-Z])(\d+)\x00")
 
@@ -40,19 +37,7 @@ _ATOM_PLACEHOLDER_RE = re.compile(r"\x00([A-Z])(\d+)\x00")
 def _is_protocol_marker_segment(text: str) -> bool:
     """整段是否只由一个或多个协议标记组成，不含普通正文。"""
     stripped = str(text or "").strip()
-    if not stripped.startswith(("[At:", "[Face:", "[CQ:")):
-        return False
     return _PROTOCOL_MARKER_RE.fullmatch(stripped) is not None
-
-
-def _ends_with_paragraph_break(text: str) -> bool:
-    """判断文本末尾（忽略行尾空白）是否停在空行（两个及以上换行）上。"""
-    core = text.rstrip(_PARAGRAPH_TRAIL_CHARS)
-    if not core.endswith("\n"):
-        return False
-    # CRLF 的 \r 也要从行尾簇里剥掉，否则 "\r\n\r\n" 只数到一个 \n。
-    trailing = core[len(core.rstrip("\r\n" + _PARAGRAPH_TRAIL_CHARS)):]
-    return trailing.count("\n") >= 2
 
 
 def compute_target_segment_length(
@@ -197,12 +182,10 @@ def _split_at_priority_cut(
 ) -> tuple[str, str] | None:
     """按标点优先级在超长 text 内切出一段，返回 (前段, 后段)。
 
-    只服务硬单条长度约束：text 超过 max_chars 时，在标点候选里选离
-    单条上限最近的切点，尽量减少段数；找不到可用候选时返回 None，
+    只服务硬单条长度约束：调用方保证 text 已超过 max_chars，在标点候选里
+    选离单条上限最近的切点，尽量减少段数；找不到可用候选时返回 None，
     由调用方走纯物理拆分兜底。no_split_around 保护的切点不参与选点。
     """
-    if not _should_priority_cut(text, max_chars):
-        return None
     position = _pick_priority_cut(
         text,
         max_chars,
@@ -219,21 +202,16 @@ def _split_at_priority_cut(
     return head, tail
 
 
-def _should_priority_cut(text: str, max_chars: int) -> bool:
-    """判断片段是否值得按标点切分：仅当超过硬单条长度。
-
-    目标长度只驱动合并（join 到 target 封口），不驱动句内切分——
-    段落由完整句子组成是更高优先级，超过目标长度的完整句子保持完整。
-    """
-    return max_chars > 0 and len(text) > max_chars
-
-
 def _cut_text_to_max(
     text: str,
     max_chars: int,
     no_split_around: list[str] | None = None,
 ) -> list[str]:
-    """把普通文本按标点优先级切到每段不超过硬单条长度；未超限时原样返回。"""
+    """把普通文本按标点优先级切到每段不超过硬单条长度；未超限时原样返回。
+
+    目标长度只驱动合并（join 到 target 封口），不驱动句内切分——段落由
+    完整句子组成是更高优先级，超过目标长度的完整句子保持完整。
+    """
     current = text.strip()
     if not current:
         return []
@@ -618,12 +596,6 @@ def _atom_local_index(
     atoms: list[str], token_prefix: str, token_number: int
 ) -> int | None:
     """占位符在本批 atoms 中的下标；不属于本批（外层掩码）时返回 None。"""
-    token_ids = getattr(atoms, "token_ids", None)
-    if token_ids is not None:
-        try:
-            return token_ids.index(token_number)
-        except ValueError:
-            return None
     atom_prefix = getattr(atoms, "prefix", "A")
     if token_prefix != atom_prefix:
         return None
@@ -689,14 +661,6 @@ def apply_force_split_to_segments(
             continue
         result.extend(_split_by_symbols_outside_atoms(segment, symbols))
     return result
-
-
-def force_split_outside_inline_atoms(
-    segments: list[str],
-    symbols: list[str] | None,
-) -> list[str]:
-    """按强制符号切分，行内代码/链接/URL 内的同名符号不参与切分。"""
-    return apply_force_split_to_segments(segments, symbols)
 
 
 def _is_symbol_only_piece(segment: str, symbols: list[str]) -> bool:
@@ -790,27 +754,11 @@ def _hard_split_overlong(segment: str, max_chars: int) -> list[str]:
     if max_chars <= 0:
         # 上限为 0 表示不限制；此处必须提前返回，否则下面的循环不会推进。
         return [segment]
+    if not segment:
+        return []
     masked, atoms = _mask_inline_atoms(segment)
-    if atoms or _ATOM_PLACEHOLDER_RE.search(masked):
-        parts: list[str] = []
-        remaining = masked
-        while len(remaining) > max_chars:
-            cut = max_chars
-            for separator in ("\n", "，", ",", "、", "；", ";", "。", "！", "？", " "):
-                idx = remaining.rfind(separator, 0, cut)
-                if idx > max_chars // 2:
-                    cut = idx + len(separator)
-                    break
-            cut = _adjust_cut_outside_atom(remaining, cut)
-            if cut <= 0 or cut >= len(remaining):
-                break
-            parts.append(_restore_inline_atoms(remaining[:cut].strip(), atoms))
-            remaining = remaining[cut:].strip()
-        if remaining:
-            parts.append(_restore_inline_atoms(remaining, atoms))
-        return parts or [segment]
-    parts = []
-    remaining = segment
+    parts: list[str] = []
+    remaining = masked
     while len(remaining) > max_chars:
         cut = max_chars
         for separator in ("\n", "，", ",", "、", "；", ";", "。", "！", "？", " "):
@@ -818,8 +766,11 @@ def _hard_split_overlong(segment: str, max_chars: int) -> list[str]:
             if idx > max_chars // 2:
                 cut = idx + len(separator)
                 break
-        parts.append(remaining[:cut].strip())
+        cut = _adjust_cut_outside_atom(remaining, cut)
+        if cut <= 0 or cut >= len(remaining):
+            break
+        parts.append(_restore_inline_atoms(remaining[:cut].strip(), atoms))
         remaining = remaining[cut:].strip()
     if remaining:
-        parts.append(remaining)
+        parts.append(_restore_inline_atoms(remaining, atoms))
     return parts

@@ -78,6 +78,7 @@ class FollowUpMixin:
     _active_follow_up_tasks: set[asyncio.Task[Any]]
     _session_locks: dict[str, asyncio.Lock]
     _session_latest_seq: dict[str, int]
+    _last_prepared: dict[str, tuple[float, dict[str, Any]]]
     _lock_reaper_task: asyncio.Task[Any] | None
 
     def _ensure_lock_reaper(self) -> None:
@@ -91,6 +92,7 @@ class FollowUpMixin:
                 await asyncio.sleep(_PENDING_REAPER_INTERVAL_SECONDS)
                 self._prune_expired_pending_follow_ups()
                 self._prune_idle_session_state()
+                self._prune_expired_prepared_slots()
         except asyncio.CancelledError:
             raise
 
@@ -192,7 +194,10 @@ class FollowUpMixin:
             fast_forward=fast_forward,
             fast_forward_delay_seconds=settings.fast_forward_delay,
             original_text=original_text,
-            trim_history_on_interrupt=settings.follow_up_mode == "interrupt",
+            trim_history_on_interrupt=(
+                settings.follow_up_mode == "interrupt"
+                and settings.discard_unsent_on_interrupt
+            ),
         )
         return pending_id
 
@@ -430,9 +435,11 @@ class FollowUpMixin:
             age = now - entry.registered_at
             if age < _PENDING_LOCK_STALE_SECONDS:
                 continue
-            logger.info(
-                "智能分段首段 %.0fs 未发出，释放会话锁给新回复: %s",
+            logger.warning(
+                "智能分段首段 %.0fs 未确认发出（发送失败或宿主未触发钩子），"
+                "%s 条补发仍挂起并已让出会话锁: %s",
                 age,
+                len(entry.segments),
                 entry.session,
             )
             self._release_pending_lock(entry)

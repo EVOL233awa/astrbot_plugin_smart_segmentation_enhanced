@@ -1,7 +1,6 @@
 """智能分段插件内部模块。"""
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import unicodedata
@@ -429,11 +428,3 @@ def normalize_content_key(text: str) -> str:
     """生成忽略空白、大小写与标点的内容签名，用于缓存容错匹配。"""
     cleaned = strip_thinking_content(str(text or ""))
     return "".join(char.lower() for char in cleaned if char.isalnum())
-
-
-def hash_normalized_text(text: str) -> str:
-    """对归一化后的文本做稳定哈希。"""
-    normalized = normalize_response_text_for_key(text)
-    if not normalized:
-        return ""
-    return hashlib.sha1(normalized.encode("utf-8")).hexdigest()

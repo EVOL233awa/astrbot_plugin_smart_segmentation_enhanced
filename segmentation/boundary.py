@@ -68,7 +68,8 @@ def _ends_with_paragraph_break(text: str) -> bool:
     core = text.rstrip(_LINEBREAK_TRAIL_CHARS)
     if not core.endswith("\n"):
         return False
-    trailing = core[len(core.rstrip("\n" + _LINEBREAK_TRAIL_CHARS)):]
+    # CRLF 的 \r 也要从行尾簇里剥掉，否则 "\r\n\r\n" 只数到一个 \n。
+    trailing = core[len(core.rstrip("\r\n" + _LINEBREAK_TRAIL_CHARS)):]
     return trailing.count("\n") >= 2
 
 
@@ -230,6 +231,54 @@ def _has_matching_quote_close(text: str, index: int) -> bool:
     return bool(close) and text.find(close, index + 1) != -1
 
 
+def _quote_step(text: str, index: int, quote_stack: list[str]) -> bool:
+    """推进引号状态；返回 True 表示当前字符已由引号逻辑消费。
+
+    开引号入栈、闭引号出栈；引号内的其它字符一律消费，避免引号里的
+    句末标点产生切点。调用方消费后需自行 index += 1。
+    """
+    char = text[index]
+    if quote_stack:
+        if char == quote_stack[-1]:
+            quote_stack.pop()
+        elif char in _QUOTE_PAIRS and _has_matching_quote_close(text, index):
+            quote_stack.append(_QUOTE_PAIRS[char])
+        return True
+    if char in _QUOTE_PAIRS and _has_matching_quote_close(text, index):
+        quote_stack.append(_QUOTE_PAIRS[char])
+        return True
+    return False
+
+
+def _scan_bracket_span(text: str, index: int) -> int | None:
+    """从 index 处的开括号扫到配对闭合，返回闭合后的下标；非括号边界返回 None。
+
+    半角括号前接 ASCII 字母数字或 ._ 时视为函数调用/下标（`split()`、
+    `arr[0]`），不作为括号边界；全角括号前接字母（`orz（沮丧）`）仍是动作段。
+    未闭合括号按普通字符处理，一个漏写的括号不该让整条回复失去全部切点。
+    """
+    char = text[index]
+    for open_bracket, close_bracket in BRACKET_PAIRS:
+        if char != open_bracket:
+            continue
+        if (
+            open_bracket in "(["
+            and index > 0
+            and (is_ascii_alnum(text[index - 1]) or text[index - 1] in "._")
+        ):
+            return None
+        depth = 1
+        scan_index = index + 1
+        while scan_index < len(text) and depth > 0:
+            if text[scan_index] == open_bracket:
+                depth += 1
+            elif text[scan_index] == close_bracket:
+                depth -= 1
+            scan_index += 1
+        return scan_index if depth == 0 else None
+    return None
+
+
 def _force_split_by_symbols(text: str, symbols: list[str] | None) -> list[str]:
     """按强制切分符号预切文本，符号保留在前段末尾；无命中返回原文本。
 
@@ -337,15 +386,7 @@ def _tier_cut_positions(text: str, tier: int) -> list[int]:
     length = len(masked)
     while index < length:
         char = masked[index]
-        if quote_stack:
-            if char == quote_stack[-1]:
-                quote_stack.pop()
-            elif char in _QUOTE_PAIRS and _has_matching_quote_close(masked, index):
-                quote_stack.append(_QUOTE_PAIRS[char])
-            index += 1
-            continue
-        if char in _QUOTE_PAIRS and _has_matching_quote_close(masked, index):
-            quote_stack.append(_QUOTE_PAIRS[char])
+        if _quote_step(masked, index, quote_stack):
             index += 1
             continue
         if char in "（(【[":
@@ -483,17 +524,7 @@ def _sentence_split_line(
     while index < length:
         char = line[index]
 
-        if quote_stack:
-            current.append(char)
-            if char == quote_stack[-1]:
-                quote_stack.pop()
-            elif char in _QUOTE_PAIRS and _has_matching_quote_close(line, index):
-                quote_stack.append(_QUOTE_PAIRS[char])
-            index += 1
-            continue
-
-        if char in _QUOTE_PAIRS and _has_matching_quote_close(line, index):
-            quote_stack.append(_QUOTE_PAIRS[char])
+        if _quote_step(line, index, quote_stack):
             current.append(char)
             index += 1
             continue
@@ -793,55 +824,15 @@ def split_text_at_brackets(text: str) -> list[str]:
     
     while index < len(text):
         char = text[index]
-        if quote_stack:
-            buffer.append(char)
-            if char == quote_stack[-1]:
-                quote_stack.pop()
-            elif char in _QUOTE_PAIRS and _has_matching_quote_close(text, index):
-                quote_stack.append(_QUOTE_PAIRS[char])
-            index += 1
-            continue
-        if char in _QUOTE_PAIRS and _has_matching_quote_close(text, index):
-            quote_stack.append(_QUOTE_PAIRS[char])
+        if _quote_step(text, index, quote_stack):
             buffer.append(char)
             index += 1
             continue
 
-        matched_pair: tuple[str, str] | None = None
-        
-        for open_bracket, close_bracket in BRACKET_PAIRS:
-            if char == open_bracket:
-                # 函数调用/下标避让只对半角括号成立：`split()`、`arr[0]`
-                # 不切；全角括号（`orz（沮丧）`、`注意【重点】`）不是代码语法，
-                # 前接字母时仍按动作段独立。
-                if (
-                    open_bracket in "(["
-                    and index > 0
-                    and (is_ascii_alnum(text[index - 1]) or text[index - 1] in "._")
-                ):
-                    break
-                matched_pair = (open_bracket, close_bracket)
-                break
-                
-        if matched_pair is None:
-            buffer.append(char)
-            index += 1
-            continue
-            
-        open_bracket, close_bracket = matched_pair
-        depth = 1
-        scan_index = index + 1
-        
-        while scan_index < len(text) and depth > 0:
-            if text[scan_index] == open_bracket:
-                depth += 1
-            elif text[scan_index] == close_bracket:
-                depth -= 1
-            scan_index += 1
-            
-        if depth != 0:
-            # 未闭合括号（颜文字、半截动作）按普通字符处理：一个漏写的
-            # 括号不应该让整条回复失去全部切点。
+        scan_index = _scan_bracket_span(text, index)
+        if scan_index is None:
+            # 非括号边界或未闭合括号（颜文字、半截动作）按普通字符处理：
+            # 一个漏写的括号不应该让整条回复失去全部切点。
             buffer.append(char)
             index += 1
             continue
@@ -960,55 +951,16 @@ def _top_level_bracket_spans(text: str) -> list[tuple[int, int]]:
     quote_stack: list[str] = []
     index = 0
     while index < len(masked_text):
-        char = masked_text[index]
-        if quote_stack:
-            if char == quote_stack[-1]:
-                quote_stack.pop()
-            elif char in _QUOTE_PAIRS and _has_matching_quote_close(
-                masked_text, index
-            ):
-                quote_stack.append(_QUOTE_PAIRS[char])
-            index += 1
-            continue
-        if char in _QUOTE_PAIRS and _has_matching_quote_close(masked_text, index):
-            quote_stack.append(_QUOTE_PAIRS[char])
+        if _quote_step(masked_text, index, quote_stack):
             index += 1
             continue
 
-        matched_pair: tuple[str, str] | None = None
-        for open_bracket, close_bracket in BRACKET_PAIRS:
-            if char == open_bracket:
-                # 函数调用/下标避让只对半角括号成立，与
-                # split_text_at_brackets 保持一致：全角括号前接字母
-                # （`orz（沮丧）`、`ab【重点】`）仍是动作段。
-                if (
-                    open_bracket in "(["
-                    and index > 0
-                    and (
-                        is_ascii_alnum(masked_text[index - 1])
-                        or masked_text[index - 1] in "._"
-                    )
-                ):
-                    break
-                matched_pair = (open_bracket, close_bracket)
-                break
-        if matched_pair is None:
+        scan_index = _scan_bracket_span(masked_text, index)
+        if scan_index is None:
             index += 1
             continue
-        open_bracket, close_bracket = matched_pair
-        depth = 1
-        scan_index = index + 1
-        while scan_index < len(masked_text) and depth > 0:
-            if masked_text[scan_index] == open_bracket:
-                depth += 1
-            elif masked_text[scan_index] == close_bracket:
-                depth -= 1
-            scan_index += 1
-        if depth == 0:
-            masked_spans.append((index, scan_index))
-            index = scan_index
-        else:
-            index += 1
+        masked_spans.append((index, scan_index))
+        index = scan_index
 
     spans: list[tuple[int, int]] = []
     for start, end in masked_spans:
